@@ -45,8 +45,10 @@ internal static class LockerAvailability
     // PostgreSQL row locks are transaction scoped and do not change door or occupancy data.
     public static async Task LockScopeAsync(ApplicationDbContext dbContext, Guid lockerId, CancellationToken cancellationToken)
     {
+        // Use FOR NO KEY UPDATE so Locker-scoped mutations serialize with each other without blocking
+        // PostgreSQL FK FOR KEY SHARE checks (e.g., LockerAccessEvent inserts) and deadlocking.
         if (dbContext.Database.IsRelational())
             await dbContext.Database.ExecuteSqlInterpolatedAsync(
-                $"SELECT \"Id\" FROM \"Locker\" WHERE \"Id\" = {lockerId} FOR UPDATE", cancellationToken);
+                $"SELECT \"Id\" FROM \"Locker\" WHERE \"Id\" = {lockerId} FOR NO KEY UPDATE", cancellationToken);
     }
 }

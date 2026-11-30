@@ -14,10 +14,22 @@ public sealed class OperatorIncidentsController(IIncidentService incidentService
     [HttpGet]
     public async Task<IActionResult> GetAll(
         [FromQuery] IncidentStatus? status,
+        [FromQuery] Guid? lockerId,
+        [FromQuery] string? type,
+        [FromQuery] Guid? assignedOperatorUserId,
+        [FromQuery] bool? requiresSiteVisit,
         CancellationToken cancellationToken)
     {
         var (userId, role) = User.GetRequiredIdentity();
-        return Ok(await incidentService.GetOperationalIncidentsAsync(userId, role, status, cancellationToken));
+        return Ok(await incidentService.GetOperationalIncidentsAsync(
+            userId, role, status, lockerId, type, assignedOperatorUserId, requiresSiteVisit, cancellationToken));
+    }
+
+    [HttpGet("summary")]
+    public async Task<IActionResult> GetSummary(CancellationToken cancellationToken)
+    {
+        var (userId, role) = User.GetRequiredIdentity();
+        return Ok(await incidentService.GetOperationalSummaryAsync(userId, role, cancellationToken));
     }
 
     [HttpPost("{id:guid}/actions")]
@@ -38,5 +50,37 @@ public sealed class OperatorIncidentsController(IIncidentService incidentService
     {
         var (userId, role) = User.GetRequiredIdentity();
         return Ok(await incidentService.UpdateStatusAsync(userId, role, id, request, cancellationToken));
+    }
+
+    [HttpPost("{id:guid}/request-site-visit")]
+    public async Task<IActionResult> RequestSiteVisit(
+        Guid id,
+        [FromBody] RequestSiteVisitRequest? request,
+        CancellationToken cancellationToken)
+    {
+        var (userId, role) = User.GetRequiredIdentity();
+        return Ok(await incidentService.RequestSiteVisitAsync(userId, role, id, request ?? new RequestSiteVisitRequest(), cancellationToken));
+    }
+
+    [HttpPost("{id:guid}/start-site-visit")]
+    [Authorize(Roles = "LockerOperator")]
+    public async Task<IActionResult> StartSiteVisit(
+        Guid id,
+        [FromBody] DepartLockerDispatchRequest? request,
+        CancellationToken cancellationToken)
+    {
+        var (userId, role) = User.GetRequiredIdentity();
+        return Ok(await incidentService.StartSiteVisitAsync(userId, role, id, request ?? new DepartLockerDispatchRequest(), cancellationToken));
+    }
+
+    [HttpPatch("{id:guid}/assign")]
+    [Authorize(Roles = "Administrator")]
+    public async Task<IActionResult> AssignOperator(
+        Guid id,
+        [FromBody] AssignIncidentOperatorRequest request,
+        CancellationToken cancellationToken)
+    {
+        Guid adminUserId = User.GetRequiredUserId();
+        return Ok(await incidentService.AssignOperatorAsync(adminUserId, id, request, cancellationToken));
     }
 }

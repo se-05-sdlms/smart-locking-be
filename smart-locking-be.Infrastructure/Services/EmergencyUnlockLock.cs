@@ -7,6 +7,21 @@ namespace smart_locking_be.Infrastructure.Services;
 
 internal static class EmergencyUnlockLock
 {
+    public static async Task TryAcquireCommandSlotAsync(
+        ApplicationDbContext db, Guid compartmentId, CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql()) return;
+        byte[] bytes = compartmentId.ToByteArray();
+        long lockKey = BitConverter.ToInt64(bytes, 0) ^ BitConverter.ToInt64(bytes, 8);
+        bool acquired = await db.Database
+            .SqlQuery<bool>($"SELECT pg_try_advisory_xact_lock({lockKey}) AS \"Value\"")
+            .SingleAsync(ct);
+        if (!acquired)
+        {
+            throw new ConflictException(LockerErrorCodes.UnlockInProgress, "An unlock command for this compartment is already in progress.");
+        }
+    }
+
     public static async Task<IDbContextTransaction?> AcquireAsync(
         ApplicationDbContext db, Guid compartmentId, CancellationToken ct)
     {

@@ -134,8 +134,13 @@ public sealed class ReturnRequestService(
         return new ReturnUnlockResponse(entity.Id, compartment.Code, opened.AccessEventId, expiresAt);
     }
 
-    public async Task FinalizeDepositAsync(Guid id, DateTimeOffset completedAt, CancellationToken cancellationToken = default)
+    public async Task FinalizeDepositAsync(
+        Guid id,
+        DateTimeOffset completedAt,
+        CancellationToken cancellationToken = default,
+        ICollection<Func<CancellationToken, Task>>? postCommitActions = null)
     {
+        bool ownsTransaction = dbContext.Database.CurrentTransaction is null;
         await using var transition = await ReturnTransitionLock.AcquireAsync(dbContext, id, cancellationToken);
         ReturnRequest entity = await FullQuery().SingleOrDefaultAsync(item => item.Id == id, cancellationToken)
             ?? throw new NotFoundException(ReturnErrorCodes.NotFound, "Return request not found.");
@@ -155,8 +160,19 @@ public sealed class ReturnRequestService(
         AddAudit(entity.ResidentProfile.UserId, "ReturnRequest.Deposited", nameof(ReturnRequest), entity.Id, entity.AllocatedCompartment.Code, now);
         await dbContext.SaveChangesAsync(cancellationToken);
         if (transition is not null) await transition.CommitAsync(cancellationToken);
-        await pushNotificationService.TrySendAsync(pushId, cancellationToken);
-        await PublishAsync(entity, cancellationToken);
+        if (!ownsTransaction && postCommitActions is not null)
+        {
+            postCommitActions.Add(async ct =>
+            {
+                await pushNotificationService.TrySendAsync(pushId, ct);
+                await PublishAsync(entity, ct);
+            });
+        }
+        else
+        {
+            await pushNotificationService.TrySendAsync(pushId, cancellationToken);
+            await PublishAsync(entity, cancellationToken);
+        }
     }
 
     public async Task<ReturnPickupSessionResponse> CreateAsync(ValidateReturnPickupRequest request, CancellationToken cancellationToken = default,
@@ -248,8 +264,13 @@ public sealed class ReturnRequestService(
         return new ReturnPickupSessionResponse(entity.Id, guestSessionToken, entity.Locker.Code, entity.AllocatedCompartment!.Code, entity.ReturnImageUrl!, timeProvider.GetUtcNow().AddMinutes(policy.GuestSessionTimeoutMinutes));
     }
 
-    public async Task FinalizePickupAsync(Guid id, DateTimeOffset completedAt, CancellationToken cancellationToken = default)
+    public async Task FinalizePickupAsync(
+        Guid id,
+        DateTimeOffset completedAt,
+        CancellationToken cancellationToken = default,
+        ICollection<Func<CancellationToken, Task>>? postCommitActions = null)
     {
+        bool ownsTransaction = dbContext.Database.CurrentTransaction is null;
         await using var transition = await ReturnTransitionLock.AcquireAsync(dbContext, id, cancellationToken);
         ReturnRequest entity = await FullQuery().SingleOrDefaultAsync(item => item.Id == id, cancellationToken)
             ?? throw new NotFoundException(ReturnErrorCodes.NotFound, "Return request not found.");
@@ -275,8 +296,19 @@ public sealed class ReturnRequestService(
         AddAudit(null, "ReturnRequest.PickedUp", nameof(ReturnRequest), entity.Id, entity.AllocatedCompartment.Code, now);
         await dbContext.SaveChangesAsync(cancellationToken);
         if (transition is not null) await transition.CommitAsync(cancellationToken);
-        await pushNotificationService.TrySendAsync(pushId, cancellationToken);
-        await PublishAsync(entity, cancellationToken);
+        if (!ownsTransaction && postCommitActions is not null)
+        {
+            postCommitActions.Add(async ct =>
+            {
+                await pushNotificationService.TrySendAsync(pushId, ct);
+                await PublishAsync(entity, ct);
+            });
+        }
+        else
+        {
+            await pushNotificationService.TrySendAsync(pushId, cancellationToken);
+            await PublishAsync(entity, cancellationToken);
+        }
     }
 
     public async Task<int> ExpireReservationsAsync(CancellationToken cancellationToken = default)

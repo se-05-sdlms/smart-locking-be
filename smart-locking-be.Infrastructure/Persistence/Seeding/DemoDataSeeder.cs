@@ -463,18 +463,37 @@ public static class DemoDataSeeder
                     CreatedAt = returned.AllocatedAt.Value
                 });
             bool closed = i % 2 == 0;
+            var dispatch = new LockerDispatch
+            {
+                Id = DemoId(89, i),
+                LockerId = locker.Id,
+                OperatorUserId = op.Id,
+                Status = closed ? LockerDispatchStatus.Completed : LockerDispatchStatus.Queued,
+                CompletedAt = closed ? historical.AddDays(1) : null,
+                Notes = "DEMO: điều phối xử lý thiết bị",
+                CreatedAt = historical,
+                UpdatedAt = closed ? historical.AddDays(1) : recent
+            };
+            db.Add(dispatch);
             var incident = new Incident
             {
                 Id = DemoId(90, i),
+                ReferenceCode = $"INC-DEMO{i:0000}",
+                Category = "CannotOpenCompartment",
                 ReporterUserId = resident.Id,
                 ReporterName = names[i - 1],
                 ReporterPhone = resident.PhoneNumber,
                 LockerId = locker.Id,
                 LockerCompartmentId = DemoId(39, i),
                 AssignedOperatorUserId = op.Id,
+                LockerDispatchId = dispatch.Id,
                 Type = "Compartment",
                 Source = IncidentSource.Resident,
                 Status = closed ? IncidentStatus.Resolved : IncidentStatus.Investigating,
+                HandlingMode = IncidentHandlingMode.RemoteThenOnSite,
+                WorkflowStage = closed ? IncidentWorkflowStage.Resolved : IncidentWorkflowStage.QueuedForSiteVisit,
+                RequiresSiteVisit = true,
+                AcknowledgedAt = historical.AddMinutes(5),
                 Title = $"DEMO {i:00}: kiểm tra đèn báo ngăn C09",
                 Description = "Tình huống mô phỏng: đèn trạng thái ngăn chập chờn.",
                 ResolutionSummary = closed ? "DEMO: đã thay đèn và kiểm tra cảm biến." : null,

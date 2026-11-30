@@ -53,6 +53,55 @@ public enum IncidentStatus
 }
 
 /// <summary>
+/// Phương thức xử lý khuyến nghị theo loại sự cố.
+/// </summary>
+public enum IncidentHandlingMode
+{
+    /// <summary>
+    /// CSKH / vận hành xử lý từ xa.
+    /// </summary>
+    Remote,
+
+    /// <summary>
+    /// Ưu tiên thử xử lý từ xa trước, nếu không thành công sẽ xếp lịch đến tủ.
+    /// </summary>
+    RemoteThenOnSite,
+
+    /// <summary>
+    /// Bắt buộc có nhân viên vận hành đến kiểm tra trực tiếp tại tủ.
+    /// </summary>
+    OnSiteRequired
+}
+
+/// <summary>
+/// Bước tiến độ chi tiết trong quy trình xử lý sự cố hiển thị cho Cư dân và Vận hành.
+/// </summary>
+public enum IncidentWorkflowStage
+{
+    Submitted,
+    Acknowledged,
+    RemoteTroubleshooting,
+    QueuedForSiteVisit,
+    OperatorEnRoute,
+    OperatorOnSite,
+    WaitingMaintenance,
+    EscalatedToAdmin,
+    Resolved
+}
+
+/// <summary>
+/// Trạng thái chuyến điều phối nhân viên đến kiểm tra tủ locker.
+/// </summary>
+public enum LockerDispatchStatus
+{
+    Queued,
+    EnRoute,
+    OnSite,
+    Completed,
+    Cancelled
+}
+
+/// <summary>
 /// Phân loại sự kiện vận hành hoặc telemetry từ thiết bị locker.
 /// </summary>
 public enum LockerEventType

@@ -49,7 +49,7 @@ public sealed class WaybillValidationTests
         public Task<int> ExpirePendingApprovalsAsync(CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<CompartmentReservationResponse> OpenCompartmentAsync(Guid requestId, string guestSessionToken, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<int> ExpireReservationsAsync(CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task FinalizeDropOffAsync(Guid requestId, DateTimeOffset completedAt, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task FinalizeDropOffAsync(Guid requestId, DateTimeOffset completedAt, CancellationToken cancellationToken = default, ICollection<Func<CancellationToken, Task>>? postCommitActions = null) => throw new NotImplementedException();
     }
 
     private static (DeliveryRequestsController Controller, FakeDeliveryRequestService Service) CreateController(

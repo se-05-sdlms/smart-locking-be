@@ -12,6 +12,7 @@ public sealed class IncidentActionConfiguration() : BaseConfiguration<IncidentAc
         NullableEnumAsString(builder.Property(entity => entity.FromStatus));
         NullableEnumAsString(builder.Property(entity => entity.ToStatus));
         Text(builder.Property(entity => entity.Notes));
+        builder.Property(entity => entity.IsPublic).IsRequired().HasDefaultValue(false);
 
         builder.HasOne(entity => entity.Incident)
             .WithMany(incident => incident.Actions)

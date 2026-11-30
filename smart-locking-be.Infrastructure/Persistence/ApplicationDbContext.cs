@@ -31,6 +31,7 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<DeviceInstallation> DeviceInstallations => Set<DeviceInstallation>();
     public DbSet<Incident> Incidents => Set<Incident>();
     public DbSet<IncidentAction> IncidentActions => Set<IncidentAction>();
+    public DbSet<LockerDispatch> LockerDispatches => Set<LockerDispatch>();
     public DbSet<LockerEvent> LockerEvents => Set<LockerEvent>();
     public DbSet<EmergencyUnlock> EmergencyUnlocks => Set<EmergencyUnlock>();
     public DbSet<MaintenanceRequest> MaintenanceRequests => Set<MaintenanceRequest>();

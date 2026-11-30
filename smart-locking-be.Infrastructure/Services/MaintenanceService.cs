@@ -11,7 +11,8 @@ using smart_locking_be.Infrastructure.Persistence;
 namespace smart_locking_be.Infrastructure.Services;
 
 public sealed class MaintenanceService(ApplicationDbContext dbContext, TimeProvider timeProvider,
-    IOperationsRealtimeNotifier? realtimeNotifier = null) : IMaintenanceService
+    IOperationsRealtimeNotifier? realtimeNotifier = null,
+    IPushNotificationService? pushNotificationService = null) : IMaintenanceService
 {
     public async Task<PagedResult<MaintenanceResponse>> GetAsync(
         Guid userId, string role, Guid? lockerId = null, Guid? compartmentId = null,
@@ -62,25 +63,25 @@ public sealed class MaintenanceService(ApplicationDbContext dbContext, TimeProvi
 
     public async Task<MaintenanceResponse> CreateAsync(Guid userId, string role, CreateMaintenanceRequest request, CancellationToken cancellationToken = default)
     {
-        await EnsureAccessAsync(userId, role, request.LockerId, cancellationToken);
         if (!Enum.IsDefined(request.Priority))
             throw BadRequestException.For("priority", "Maintenance priority is invalid.");
         if (string.IsNullOrWhiteSpace(request.Description))
             throw BadRequestException.For("description", "Maintenance description is required.");
-        if (request.CompartmentId.HasValue && !await dbContext.LockerCompartments.AnyAsync(
-            item => item.Id == request.CompartmentId && item.LockerId == request.LockerId,
-            cancellationToken))
-            throw new NotFoundException(LockerErrorCodes.InvalidCompartment, "Locker compartment not found.");
-        if (request.IncidentId.HasValue && !await dbContext.Incidents.AnyAsync(item =>
-            item.Id == request.IncidentId && item.LockerId == request.LockerId &&
-            item.LockerCompartmentId == request.CompartmentId, cancellationToken))
-            throw new BadRequestException(MaintenanceErrorCodes.InvalidRequest, "Incident does not match the locker or compartment under maintenance.");
 
         await using IDbContextTransaction? transaction = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
             ? await dbContext.Database.BeginTransactionAsync(cancellationToken) : null;
         await LockerAvailability.LockScopeAsync(dbContext, request.LockerId, cancellationToken);
+        await EnsureAccessAsync(userId, role, request.LockerId, cancellationToken);
         if (!await dbContext.Lockers.AnyAsync(item => item.Id == request.LockerId, cancellationToken))
             throw new NotFoundException(LockerErrorCodes.NotFound, "Locker not found.");
+        if (request.CompartmentId.HasValue && !await dbContext.LockerCompartments.AnyAsync(
+            item => item.Id == request.CompartmentId && item.LockerId == request.LockerId,
+            cancellationToken))
+            throw new NotFoundException(LockerErrorCodes.InvalidCompartment, "Locker compartment not found.");
+        if (request.IncidentId.HasValue && !await dbContext.Incidents.AsNoTracking().AnyAsync(item =>
+            item.Id == request.IncidentId && item.LockerId == request.LockerId &&
+            item.LockerCompartmentId == request.CompartmentId, cancellationToken))
+            throw new BadRequestException(MaintenanceErrorCodes.InvalidRequest, "Incident does not match the locker or compartment under maintenance.");
         DateTimeOffset now = timeProvider.GetUtcNow();
         MaintenanceRequest entity = new()
         {
@@ -104,8 +105,54 @@ public sealed class MaintenanceService(ApplicationDbContext dbContext, TimeProvi
             CreatedAt = now
         });
         dbContext.MaintenanceRequests.Add(entity);
-        AddAudit(userId, "Maintenance.Created", entity.Id, entity.Description, now);
-        await dbContext.SaveChangesAsync(cancellationToken);
+        if (request.IncidentId.HasValue)
+        {
+            Incident? linkedIncident = await dbContext.Incidents.SingleOrDefaultAsync(i => i.Id == request.IncidentId.Value, cancellationToken);
+            if (linkedIncident is not null && dbContext.Database.IsRelational())
+            {
+                await dbContext.Entry(linkedIncident).ReloadAsync(cancellationToken);
+            }
+            if (linkedIncident is null || linkedIncident.Status == IncidentStatus.Resolved)
+            {
+                throw new ConflictException(IncidentErrorCodes.InvalidState, "Cannot link a maintenance request to a resolved incident.");
+            }
+            if (linkedIncident.Status == IncidentStatus.Escalated && role != nameof(UserRole.Administrator))
+            {
+                throw new ForbiddenException(IncidentErrorCodes.AccessDenied, "Escalated incidents can only be updated by an administrator.");
+            }
+            IncidentStatus prev = linkedIncident.Status;
+            if (linkedIncident.Status == IncidentStatus.Open)
+            {
+                linkedIncident.Status = IncidentStatus.Investigating;
+            }
+            linkedIncident.AcknowledgedAt ??= now;
+            linkedIncident.WorkflowStage = IncidentWorkflowStage.WaitingMaintenance;
+            linkedIncident.UpdatedAt = now;
+            dbContext.IncidentActions.Add(new IncidentAction
+            {
+                Id = Guid.NewGuid(),
+                IncidentId = linkedIncident.Id,
+                ActionByUserId = userId,
+                ActionType = "MaintenanceCreated",
+                FromStatus = prev != linkedIncident.Status ? prev : null,
+                ToStatus = prev != linkedIncident.Status ? linkedIncident.Status : null,
+                Notes = $"Đã tạo phiếu bảo trì kỹ thuật cho sự cố này: {entity.Description}",
+                CreatedAt = now,
+                IsPublic = true
+            });
+            AddAudit(userId, "Maintenance.Created", entity.Id, entity.Description, now);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            if (linkedIncident.LockerDispatchId.HasValue)
+            {
+                await IncidentService.CompleteDispatchIfFinishedAsync(dbContext, linkedIncident.LockerDispatchId.Value, now, cancellationToken);
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+        }
+        else
+        {
+            AddAudit(userId, "Maintenance.Created", entity.Id, entity.Description, now);
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         await PublishChangedAsync(entity, now, cancellationToken);
         return await LoadAsync(entity.Id, cancellationToken);
@@ -153,8 +200,114 @@ public sealed class MaintenanceService(ApplicationDbContext dbContext, TimeProvi
             CreatedAt = now
         });
         AddAudit(userId, "Maintenance.StatusChanged", id, $"{previous} -> {request.Status}", now);
+        List<Guid> pushIds = [];
+        Incident? syncedIncident = null;
+        if (entity.IncidentId.HasValue && request.Status is MaintenanceStatus.Closed or MaintenanceStatus.Cancelled)
+        {
+            bool hasOtherOpenMaintenance = await dbContext.MaintenanceRequests.AnyAsync(
+                m => m.IncidentId == entity.IncidentId.Value &&
+                     m.Id != entity.Id &&
+                     (m.Status == MaintenanceStatus.Open || m.Status == MaintenanceStatus.InProgress),
+                cancellationToken);
+            Incident? linkedIncident = hasOtherOpenMaintenance
+                ? null
+                : await dbContext.Incidents.SingleOrDefaultAsync(i => i.Id == entity.IncidentId.Value, cancellationToken);
+            if (linkedIncident is not null &&
+                linkedIncident.Status != IncidentStatus.Resolved &&
+                linkedIncident.Status != IncidentStatus.Escalated &&
+                linkedIncident.WorkflowStage == IncidentWorkflowStage.WaitingMaintenance)
+            {
+                // Persist closed/cancelled maintenance status under locker lock before sync queries MaintenanceRequests.
+                await dbContext.SaveChangesAsync(cancellationToken);
+
+                LockerDispatch? attachedDispatch = linkedIncident.LockerDispatchId.HasValue
+                    ? await dbContext.LockerDispatches.SingleOrDefaultAsync(
+                        d => d.Id == linkedIncident.LockerDispatchId.Value,
+                        cancellationToken)
+                    : null;
+                bool hadActiveDispatchLink = attachedDispatch is not null &&
+                    attachedDispatch.Status is LockerDispatchStatus.Queued or LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite;
+                if (!hadActiveDispatchLink && linkedIncident.LockerDispatchId.HasValue)
+                {
+                    // Clear stale terminal dispatch FK so post-maintenance triage uses only active locker dispatch state.
+                    linkedIncident.LockerDispatchId = null;
+                    linkedIncident.LockerDispatch = null;
+                }
+
+                linkedIncident.WorkflowStage = linkedIncident.RequiresSiteVisit
+                    ? IncidentWorkflowStage.QueuedForSiteVisit
+                    : IncidentWorkflowStage.Acknowledged;
+                linkedIncident.UpdatedAt = now;
+
+                dbContext.IncidentActions.Add(new IncidentAction
+                {
+                    Id = Guid.NewGuid(),
+                    IncidentId = linkedIncident.Id,
+                    ActionByUserId = userId,
+                    ActionType = request.Status == MaintenanceStatus.Closed ? "MaintenanceClosed" : "MaintenanceCancelled",
+                    Notes = request.Status == MaintenanceStatus.Closed
+                        ? $"Phiếu bảo trì đã đóng ({entity.ResolutionSummary}). Vui lòng kiểm tra và đóng sự cố."
+                        : $"Phiếu bảo trì đã hủy ({request.Notes?.Trim()}). Vui lòng xác định hướng xử lý tiếp theo.",
+                    CreatedAt = now,
+                    IsPublic = true
+                });
+
+                LockerDispatch? lockerActiveDispatch = await dbContext.LockerDispatches
+                    .Include(d => d.OperatorUser)
+                        .ThenInclude(u => u!.ResidentProfile)
+                    .Where(d => d.LockerId == entity.LockerId &&
+                                (d.Status == LockerDispatchStatus.Queued ||
+                                 d.Status == LockerDispatchStatus.EnRoute ||
+                                 d.Status == LockerDispatchStatus.OnSite))
+                    .OrderByDescending(d => d.Status)
+                    .ThenBy(d => d.CreatedAt)
+                    .FirstOrDefaultAsync(cancellationToken);
+
+                if (lockerActiveDispatch is not null &&
+                    linkedIncident.Status == IncidentStatus.Investigating &&
+                    (hadActiveDispatchLink || linkedIncident.RequiresSiteVisit))
+                {
+                    Locker locker = await dbContext.Lockers.SingleAsync(l => l.Id == entity.LockerId, cancellationToken);
+                    await IncidentService.AttachOrCreateDispatchCoreAsync(
+                        dbContext,
+                        linkedIncident,
+                        locker,
+                        now,
+                        pushIds,
+                        notifyReporter: true,
+                        cancellationToken);
+                }
+
+                syncedIncident = linkedIncident;
+            }
+        }
         await dbContext.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        if (pushNotificationService is not null)
+        {
+            foreach (Guid pushId in pushIds)
+            {
+                await pushNotificationService.TrySendAsync(pushId, cancellationToken);
+            }
+        }
+        if (syncedIncident is not null && realtimeNotifier is not null)
+        {
+            RealtimeEvent incidentEvent = new(
+                "IncidentUpdated",
+                syncedIncident.Id,
+                syncedIncident.LockerId,
+                syncedIncident.Status.ToString(),
+                syncedIncident.Title,
+                syncedIncident.UpdatedAt);
+            if (syncedIncident.LockerId.HasValue)
+            {
+                await realtimeNotifier.PublishToLockerAsync(syncedIncident.LockerId.Value, incidentEvent, cancellationToken);
+            }
+            if (syncedIncident.ReporterUserId.HasValue)
+            {
+                await realtimeNotifier.PublishToUserAsync(syncedIncident.ReporterUserId.Value, incidentEvent, cancellationToken);
+            }
+        }
         await PublishChangedAsync(entity, now, cancellationToken);
         return await LoadAsync(id, cancellationToken);
     }

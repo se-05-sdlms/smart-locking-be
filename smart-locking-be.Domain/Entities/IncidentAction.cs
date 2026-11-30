@@ -43,6 +43,11 @@ public sealed class IncidentAction
     public string? Notes { get; set; }
 
     /// <summary>
+    /// Có hiển thị bước xử lý này trên timeline phía cư dân/khách hay không.
+    /// </summary>
+    public bool IsPublic { get; set; } = false;
+
+    /// <summary>
     /// Thời điểm hành động được ghi nhận.
     /// </summary>
     public DateTimeOffset CreatedAt { get; set; }

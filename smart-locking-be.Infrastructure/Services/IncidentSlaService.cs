@@ -50,24 +50,51 @@ public sealed class IncidentSlaService(
         }
 
         DateTimeOffset now = timeProvider.GetUtcNow();
-        SystemPolicy? policy = await dbContext.SystemPolicies.AsNoTracking().SingleOrDefaultAsync(item => item.IsActive &&
-            item.EffectiveFrom <= now && (item.EffectiveTo == null || now < item.EffectiveTo), cancellationToken);
         double warningFraction = Math.Clamp(settings.WarningPercent, 1, 99) / 100d;
-        List<Incident> open = await dbContext.Incidents
+        var openCandidates = await dbContext.Incidents
+            .AsNoTracking()
             .Where(incident => incident.Status == IncidentStatus.Open || incident.Status == IncidentStatus.Investigating)
+            .Select(incident => new { incident.Id, incident.LockerId })
             .ToListAsync(cancellationToken);
 
         int warned = 0;
         int escalated = 0;
-        foreach (Incident incident in open)
+        foreach (var candidate in openCandidates)
         {
+            Incident? publishedEscalation = null;
+            await using var tx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
+                ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+                : null;
+            if (candidate.LockerId.HasValue && dbContext.Database.IsRelational())
+            {
+                await LockerAvailability.LockScopeAsync(dbContext, candidate.LockerId.Value, cancellationToken);
+            }
+
+            Incident? incident = await dbContext.Incidents
+                .SingleOrDefaultAsync(item => item.Id == candidate.Id, cancellationToken);
+            if (incident is null)
+            {
+                if (tx is not null) await tx.CommitAsync(cancellationToken);
+                continue;
+            }
+            if (dbContext.Database.IsRelational())
+            {
+                await dbContext.Entry(incident).ReloadAsync(cancellationToken);
+            }
+            if (incident.Status is not (IncidentStatus.Open or IncidentStatus.Investigating))
+            {
+                if (tx is not null) await tx.CommitAsync(cancellationToken);
+                continue;
+            }
+
+            SystemPolicy? policy = await dbContext.SystemPolicies.AsNoTracking().SingleOrDefaultAsync(item => item.IsActive &&
+                item.EffectiveFrom <= now && (item.EffectiveTo == null || now < item.EffectiveTo), cancellationToken);
             IncidentPriority priority = GetPriority(incident.Type);
             SlaTargets targets = TargetsFor(priority, policy, settings);
             TimeSpan sinceCreated = now - incident.CreatedAt;
             TimeSpan acknowledgeLimit = TimeSpan.FromMinutes(targets.AcknowledgeMinutes);
             TimeSpan resolveLimit = TimeSpan.FromMinutes(targets.ResolveMinutes);
-            // Acknowledgement is only pending while nobody has picked the incident up.
-            bool awaitingAcknowledge = incident.Status == IncidentStatus.Open && incident.AssignedOperatorUserId is null;
+            bool awaitingAcknowledge = incident.Status == IncidentStatus.Open && incident.AcknowledgedAt is null;
 
             string? breach = null;
             if (awaitingAcknowledge && sinceCreated >= acknowledgeLimit)
@@ -81,14 +108,13 @@ public sealed class IncidentSlaService(
 
             if (breach is not null)
             {
-                await EscalateAsync(incident, breach, now, cancellationToken);
+                await EscalateUnderLockAsync(incident, breach, now, cancellationToken);
                 escalated++;
-                continue;
+                publishedEscalation = incident;
             }
-
-            if (awaitingAcknowledge && sinceCreated >= acknowledgeLimit * warningFraction &&
-                await WarnAsync(incident, AcknowledgeWarningType,
-                    $"Sự cố '{incident.Title}' sắp quá hạn tiếp nhận ({priority}).", now, cancellationToken))
+            else if (awaitingAcknowledge && sinceCreated >= acknowledgeLimit * warningFraction &&
+                     await WarnAsync(incident, AcknowledgeWarningType,
+                         $"Sự cố '{incident.Title}' sắp quá hạn tiếp nhận ({priority}).", now, cancellationToken))
             {
                 warned++;
             }
@@ -98,15 +124,22 @@ public sealed class IncidentSlaService(
             {
                 warned++;
             }
+
+            if (tx is not null) await tx.CommitAsync(cancellationToken);
+            if (publishedEscalation is not null)
+            {
+                await PublishAsync(publishedEscalation, cancellationToken);
+            }
         }
 
         return new IncidentSlaRunResult(warned, escalated);
     }
 
-    private async Task EscalateAsync(Incident incident, string reason, DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task EscalateUnderLockAsync(Incident incident, string reason, DateTimeOffset now, CancellationToken cancellationToken)
     {
         IncidentStatus previous = incident.Status;
         incident.Status = IncidentStatus.Escalated;
+        incident.WorkflowStage = IncidentWorkflowStage.EscalatedToAdmin;
         incident.EscalatedAt = now;
         incident.UpdatedAt = now;
         dbContext.IncidentActions.Add(new IncidentAction
@@ -118,7 +151,8 @@ public sealed class IncidentSlaService(
             FromStatus = previous,
             ToStatus = IncidentStatus.Escalated,
             Notes = $"Tự động chuyển cấp xử lý: {reason}",
-            CreatedAt = now
+            CreatedAt = now,
+            IsPublic = false
         });
         dbContext.AuditLogs.Add(new AuditLog
         {
@@ -143,7 +177,11 @@ public sealed class IncidentSlaService(
         }
 
         await dbContext.SaveChangesAsync(cancellationToken);
-        await PublishAsync(incident, cancellationToken);
+        if (incident.LockerDispatchId.HasValue)
+        {
+            await IncidentService.CompleteDispatchIfFinishedAsync(dbContext, incident.LockerDispatchId.Value, now, cancellationToken);
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
     }
 
     /// <summary>Gửi cảnh báo sớm một lần cho mỗi mốc; trả false nếu đã gửi hoặc không có ai để báo.</summary>

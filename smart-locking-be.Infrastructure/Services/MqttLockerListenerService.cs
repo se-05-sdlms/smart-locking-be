@@ -191,6 +191,20 @@ public sealed class MqttLockerListenerService(
         await scope.ServiceProvider.GetRequiredService<LockerConnectionMonitor>()
             .RecordSignalAsync(deviceIdentifier, LockerConnectionStatus.Online, cancellationToken);
 
+        await using var tx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        if (dbContext.Database.IsRelational())
+        {
+            await LockerAvailability.LockScopeAsync(dbContext, locker.Id, cancellationToken);
+            await dbContext.Entry(compartment).ReloadAsync(cancellationToken);
+        }
+        if (deviceTime.HasValue && compartment.DoorStatusObservedAt >= occurredAt)
+        {
+            if (tx is not null) await tx.CommitAsync(cancellationToken);
+            return;
+        }
+
         DoorStatus previousDoorStatus = compartment.DoorStatus;
         compartment.DoorStatusObservedAt = occurredAt;
         if (previousDoorStatus != doorStatus)
@@ -211,18 +225,37 @@ public sealed class MqttLockerListenerService(
             });
         }
 
+        List<Incident> resolvedAlerts = [];
+        List<Func<CancellationToken, Task>> postCommitActions = [];
         if (previousDoorStatus == DoorStatus.Open && doorStatus == DoorStatus.Closed)
         {
-            await FinalizeActiveAccessAsync(scope.ServiceProvider, dbContext, compartment.Id, now, cancellationToken);
-            await ResolveDoorOpenAlertsAsync(scope.ServiceProvider, dbContext, locker.Id, compartment.Id, compartment.Code, now, cancellationToken);
+            await FinalizeActiveAccessAsync(scope.ServiceProvider, dbContext, compartment.Id, now, postCommitActions, cancellationToken);
+            resolvedAlerts = await ResolveDoorOpenAlertsUnderLockAsync(dbContext, compartment.Id, compartment.Code, now, cancellationToken);
         }
 
         await dbContext.SaveChangesAsync(cancellationToken);
+        if (tx is not null) await tx.CommitAsync(cancellationToken);
+
+        foreach (Func<CancellationToken, Task> postCommit in postCommitActions)
+        {
+            await postCommit(cancellationToken);
+        }
+
+        var notifier = scope.ServiceProvider.GetRequiredService<IOperationsRealtimeNotifier>();
+        foreach (Incident alert in resolvedAlerts)
+        {
+            RealtimeEvent statusEvent = new("IncidentUpdated", alert.Id, locker.Id,
+                IncidentStatus.Resolved.ToString(), alert.Title, now);
+            await notifier.PublishToLockerAsync(locker.Id, statusEvent, cancellationToken);
+            if (alert.AssignedOperatorUserId.HasValue)
+            {
+                await notifier.PublishToUserAsync(alert.AssignedOperatorUserId.Value, statusEvent, cancellationToken);
+            }
+        }
         if (previousDoorStatus != doorStatus)
         {
-            await scope.ServiceProvider.GetRequiredService<IOperationsRealtimeNotifier>()
-                .PublishToLockerAsync(locker.Id, new RealtimeEvent("LockerDoorChanged", compartment.Id,
-                    locker.Id, doorStatus.ToString(), compartment.Code, now), cancellationToken);
+            await notifier.PublishToLockerAsync(locker.Id, new RealtimeEvent("LockerDoorChanged", compartment.Id,
+                locker.Id, doorStatus.ToString(), compartment.Code, now), cancellationToken);
         }
 
         logger.LogInformation("[MQTT IN] Locker '{DeviceId}' - compartment {Channel} -> door: {Status} (online)",
@@ -263,6 +296,7 @@ public sealed class MqttLockerListenerService(
         ApplicationDbContext dbContext,
         Guid compartmentId,
         DateTimeOffset completedAt,
+        ICollection<Func<CancellationToken, Task>> postCommitActions,
         CancellationToken cancellationToken)
     {
         LockerAccessEvent? access = await dbContext.LockerAccessEvents
@@ -277,27 +311,25 @@ public sealed class MqttLockerListenerService(
         {
             case LockerAccessType.ShipperDropOff when access.DeliveryRequestId.HasValue:
                 await services.GetRequiredService<IDeliveryRequestService>()
-                    .FinalizeDropOffAsync(access.DeliveryRequestId.Value, completedAt, cancellationToken);
+                    .FinalizeDropOffAsync(access.DeliveryRequestId.Value, completedAt, cancellationToken, postCommitActions);
                 break;
             case LockerAccessType.ResidentPickup when access.ParcelId.HasValue:
                 await services.GetRequiredService<IParcelService>()
-                    .FinalizeRetrievalAsync(access.ParcelId.Value, access.UserId, completedAt, cancellationToken);
+                    .FinalizeRetrievalAsync(access.ParcelId.Value, access.UserId, completedAt, cancellationToken, postCommitActions);
                 break;
             case LockerAccessType.ResidentReturnDropOff when access.ReturnRequestId.HasValue:
                 await services.GetRequiredService<IReturnRequestService>()
-                    .FinalizeDepositAsync(access.ReturnRequestId.Value, completedAt, cancellationToken);
+                    .FinalizeDepositAsync(access.ReturnRequestId.Value, completedAt, cancellationToken, postCommitActions);
                 break;
             case LockerAccessType.ShipperReturnPickup when access.ReturnRequestId.HasValue:
                 await services.GetRequiredService<IReturnPickupSessionService>()
-                    .FinalizePickupAsync(access.ReturnRequestId.Value, completedAt, cancellationToken);
+                    .FinalizePickupAsync(access.ReturnRequestId.Value, completedAt, cancellationToken, postCommitActions);
                 break;
         }
     }
 
-    private static async Task ResolveDoorOpenAlertsAsync(
-        IServiceProvider services,
+    private static async Task<List<Incident>> ResolveDoorOpenAlertsUnderLockAsync(
         ApplicationDbContext dbContext,
-        Guid lockerId,
         Guid compartmentId,
         string compartmentCode,
         DateTimeOffset now,
@@ -306,21 +338,33 @@ public sealed class MqttLockerListenerService(
         List<Incident> openAlerts = await dbContext.Incidents
             .Where(item => item.LockerCompartmentId == compartmentId &&
                            item.Type == "DoorOpenTooLong" &&
-                           item.Status != IncidentStatus.Resolved)
+                           item.Source == IncidentSource.System &&
+                           item.Status != IncidentStatus.Resolved &&
+                           item.Status != IncidentStatus.Escalated &&
+                           item.WorkflowStage != IncidentWorkflowStage.WaitingMaintenance)
             .ToListAsync(cancellationToken);
 
-        if (openAlerts.Count == 0) return;
+        if (openAlerts.Count == 0)
+        {
+            return openAlerts;
+        }
 
-        var notifier = services.GetRequiredService<IOperationsRealtimeNotifier>();
         string summary = $"Cửa ngăn {compartmentCode} đã được đóng lại an toàn.";
+        HashSet<Guid> affectedDispatchIds = [];
 
         foreach (Incident alert in openAlerts)
         {
             IncidentStatus prevStatus = alert.Status;
             alert.Status = IncidentStatus.Resolved;
+            alert.WorkflowStage = IncidentWorkflowStage.Resolved;
+            alert.AcknowledgedAt ??= now;
             alert.ResolvedAt = now;
             alert.ResolutionSummary = summary;
             alert.UpdatedAt = now;
+            if (alert.LockerDispatchId.HasValue)
+            {
+                affectedDispatchIds.Add(alert.LockerDispatchId.Value);
+            }
 
             dbContext.IncidentActions.Add(new IncidentAction
             {
@@ -331,17 +375,17 @@ public sealed class MqttLockerListenerService(
                 FromStatus = prevStatus,
                 ToStatus = IncidentStatus.Resolved,
                 Notes = summary,
-                CreatedAt = now
+                CreatedAt = now,
+                IsPublic = true
             });
-
-            RealtimeEvent statusEvent = new("IncidentUpdated", alert.Id, lockerId,
-                IncidentStatus.Resolved.ToString(), alert.Title, now);
-            await notifier.PublishToLockerAsync(lockerId, statusEvent, cancellationToken);
-            if (alert.AssignedOperatorUserId.HasValue)
-            {
-                await notifier.PublishToUserAsync(alert.AssignedOperatorUserId.Value, statusEvent, cancellationToken);
-            }
         }
+
+        await dbContext.SaveChangesAsync(cancellationToken);
+        foreach (Guid dispatchId in affectedDispatchIds)
+        {
+            await IncidentService.CompleteDispatchIfFinishedAsync(dbContext, dispatchId, now, cancellationToken);
+        }
+        return openAlerts;
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
