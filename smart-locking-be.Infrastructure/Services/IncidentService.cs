@@ -2870,7 +2870,7 @@ public sealed class IncidentService(
 
     private static string FormatPublicMilestoneNote(IncidentAction action, Incident incident) => action.ActionType switch
     {
-        "Created" => "Đã tiếp nhận báo cáo sự cố.",
+        "Created" => "Hệ thống đã nhận báo cáo.",
         "StatusChanged" when action.ToStatus == IncidentStatus.Investigating => "Nhân viên vận hành đã tiếp nhận và đang kiểm tra sự cố.",
         "StatusChanged" when action.ToStatus == IncidentStatus.Escalated => "Sự cố đã được chuyển cấp để xử lý tiếp.",
         "StatusChanged" when action.ToStatus == IncidentStatus.Resolved =>
@@ -2886,7 +2886,7 @@ public sealed class IncidentService(
         "OperatorOnSite" => "Nhân viên vận hành đã có mặt tại tủ.",
         "DispatchSynced" => "Đã ghép vào chuyến hỗ trợ tại tủ.",
         "DispatchSyncedEnRoute" => "Đã ghép vào chuyến đang di chuyển tới tủ.",
-        "DispatchSyncedOnSite" => "Đã tiếp nhận vào chuyến đang có mặt tại tủ.",
+        "DispatchSyncedOnSite" => "Nhân viên vận hành đã tiếp nhận vào chuyến đang có mặt tại tủ.",
         "MaintenanceCreated" => "Đã tạo yêu cầu bảo trì kỹ thuật để xử lý sự cố.",
         "MaintenanceClosed" => "Đã hoàn tất bước bảo trì kỹ thuật.",
         "MaintenanceCancelled" => "Đã hủy yêu cầu bảo trì kỹ thuật và chuyển xử lý tiếp.",

@@ -1830,6 +1830,42 @@ public sealed class IncidentDispatchWorkflowUnitTests
         }
     }
 
+    [Fact]
+    public async Task CreatedAndSiteVisitPublicNotes_DistinguishSystemReceiptFromOperatorAck_AndFilterInternalNotes()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 11, 30, 14, 40, 0, TimeSpan.Zero));
+        await using var db = CreateDbContext();
+        var (_, op1, _, locker, comp1, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
+        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+
+        var resCreated = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
+            "Compartment", "Không mở được ngăn", "Ngăn kẹt", LockerId: locker.Id, LockerCompartmentId: comp1.Id, Category: "CannotOpenCompartment"));
+        var guestCreated = await service.CreateGuestIncidentAsync(
+            new CreateGuestIncidentRequest(locker.Code, "Other", "Khách báo tủ", "Mô tả sự cố tủ", Category: "Other"), null);
+
+        var resBeforeAck = await service.GetIncidentAsync(res1.Id, nameof(UserRole.Resident), resCreated.Id);
+        var guestBeforeAck = await service.GetGuestIncidentByReferenceAsync(guestCreated.ReferenceCode, locker.Code, guestCreated.LookupToken);
+        Assert.Equal("Hệ thống đã nhận báo cáo.", Assert.Single(resBeforeAck.Actions, a => a.ActionType == "Created").Notes);
+        Assert.Equal("Hệ thống đã nhận báo cáo.", Assert.Single(guestBeforeAck.Timeline, t => t.ActionType == "Created").Notes);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), resCreated.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Investigating, Notes: "INTERNAL-ACK-SECRET"));
+
+        clock.Advance(TimeSpan.FromMinutes(45));
+        await service.RequestSiteVisitAsync(op1.Id, nameof(UserRole.LockerOperator), resCreated.Id,
+            new RequestSiteVisitRequest("INTERNAL-SITE-SECRET"));
+
+        var resAfterSchedule = await service.GetIncidentAsync(res1.Id, nameof(UserRole.Resident), resCreated.Id);
+        var ackAction = Assert.Single(resAfterSchedule.Actions, a => a.ActionType == "StatusChanged" && a.ToStatus == IncidentStatus.Investigating);
+        var siteAction = Assert.Single(resAfterSchedule.Actions, a => a.ActionType == "SiteVisitRequested");
+        Assert.StartsWith("Nhân viên vận hành đã tiếp nhận", ackAction.Notes);
+        Assert.DoesNotContain("INTERNAL-ACK-SECRET", ackAction.Notes);
+        Assert.DoesNotContain("INTERNAL-SITE-SECRET", siteAction.Notes ?? string.Empty);
+        Assert.True(siteAction.CreatedAt > ackAction.CreatedAt);
+        Assert.True(ackAction.CreatedAt > resAfterSchedule.CreatedAt);
+    }
+
     private sealed class LockDelayTimeProvider(DateTimeOffset initial) : TimeProvider
     {
         private DateTimeOffset _now = initial;
