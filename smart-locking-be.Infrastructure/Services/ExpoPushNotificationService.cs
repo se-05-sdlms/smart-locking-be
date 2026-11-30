@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using smart_locking_be.Application.DTOs.Notifications;
 using smart_locking_be.Application.Interfaces.Services;
@@ -15,7 +17,9 @@ public sealed class ExpoPushNotificationService(
     HttpClient httpClient,
     TimeProvider timeProvider,
     ILogger<ExpoPushNotificationService> logger,
-    IOperationsRealtimeNotifier? realtimeNotifier = null) : IPushNotificationService
+    IOperationsRealtimeNotifier? realtimeNotifier = null,
+    IHostEnvironment? hostEnvironment = null,
+    IConfiguration? configuration = null) : IPushNotificationService
 {
     private const string ExpoPushEndpoint = "https://exp.host/--/api/v2/push/send";
     private const string DeliveryApprovalRequestType = "DeliveryApprovalRequested";
@@ -151,6 +155,11 @@ public sealed class ExpoPushNotificationService(
     public async Task<int> RetryPendingDeliveryApprovalNotificationsAsync(
         CancellationToken cancellationToken = default)
     {
+        if (IsOutboundPushBlocked())
+        {
+            return 0;
+        }
+
         DateTimeOffset now = timeProvider.GetUtcNow();
         List<Guid> notificationIds = await dbContext.Notifications
             .AsNoTracking()
@@ -193,6 +202,16 @@ public sealed class ExpoPushNotificationService(
         if (notification.Channel != NotificationChannel.Push ||
             notification.DeliveryStatus == NotificationDeliveryStatus.Sent)
         {
+            return;
+        }
+
+        if (IsOutboundPushBlocked())
+        {
+            logger.LogInformation(
+                "[PUSH SIM] Skipping Expo outbound push for notification {NotificationId} (Env={Environment}, Mqtt:Simulate={Simulate}).",
+                notificationId,
+                hostEnvironment?.EnvironmentName,
+                configuration?["Mqtt:Simulate"]);
             return;
         }
 
@@ -257,6 +276,24 @@ public sealed class ExpoPushNotificationService(
             : NotificationDeliveryStatus.Failed;
         notification.SentAt = sent ? timeProvider.GetUtcNow() : null;
         await dbContext.SaveChangesAsync(cancellationToken);
+    }
+
+    private bool IsOutboundPushBlocked()
+    {
+        if (configuration is null)
+        {
+            return false;
+        }
+
+        if (bool.TryParse(configuration["Push:DisableOutbound"], out bool disableOutbound) && disableOutbound)
+        {
+            return true;
+        }
+
+        return hostEnvironment is not null &&
+               hostEnvironment.IsDevelopment() &&
+               bool.TryParse(configuration["Mqtt:Simulate"], out bool mqttSimulate) &&
+               mqttSimulate;
     }
 
     private async Task MarkFailedAsync(Guid notificationId)
