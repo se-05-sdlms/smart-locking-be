@@ -20,6 +20,7 @@ public sealed record ParcelListItemResponse(
     string LockerAddress,
     Guid CompartmentId,
     string CompartmentCode,
+    string? ParcelImageUrl,
     DateTimeOffset StoredAt,
     DateTimeOffset PickupDueAt,
     DateTimeOffset MaxStorageUntil,

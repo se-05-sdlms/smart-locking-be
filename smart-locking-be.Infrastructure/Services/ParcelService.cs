@@ -74,6 +74,7 @@ public sealed class ParcelService(ApplicationDbContext dbContext, IPushNotificat
                 parcel.DeliveryRequest.Locker.Address,
                 parcel.DeliveryRequest.AllocatedCompartmentId!.Value,
                 parcel.DeliveryRequest.AllocatedCompartment!.Code,
+                parcel.DeliveryRequest.ParcelImageUrl,
                 parcel.StoredAt,
                 parcel.PickupDueAt,
                 parcel.MaxStorageUntil,
