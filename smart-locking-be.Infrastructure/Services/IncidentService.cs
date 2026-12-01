@@ -254,6 +254,7 @@ public sealed class IncidentService(
         string? type = null,
         Guid? assignedOperatorUserId = null,
         bool? requiresSiteVisit = null,
+        bool includeResolved = true,
         CancellationToken cancellationToken = default)
     {
         DateTimeOffset now = timeProvider.GetUtcNow();
@@ -263,6 +264,10 @@ public sealed class IncidentService(
         if (status.HasValue)
         {
             query = query.Where(incident => incident.Status == status);
+        }
+        if (!includeResolved)
+        {
+            query = query.Where(incident => incident.Status != IncidentStatus.Resolved);
         }
         if (lockerId.HasValue)
         {
@@ -2948,6 +2953,7 @@ public sealed class IncidentService(
         {
             if (isAdmin)
             {
+                actions.Add("add_note");
                 actions.Add("reopen");
                 actions.Add("resolve");
                 actions.Add("assign_ticket");

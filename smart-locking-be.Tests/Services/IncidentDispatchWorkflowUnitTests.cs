@@ -1866,6 +1866,94 @@ public sealed class IncidentDispatchWorkflowUnitTests
         Assert.True(ackAction.CreatedAt > resAfterSchedule.CreatedAt);
     }
 
+    [Fact]
+    public async Task EscalatedIncident_AllowsAdminAddNoteInAllowedActionsAndService_WhileBlockingOperator_AndClearsActionsWhenResolved()
+    {
+        await using var db = CreateDbContext();
+        var clock = new MutableTimeProvider(BaseNow);
+        var (admin, op1, _, locker, comp1, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
+        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+
+        var created = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
+            "Parcel", "Giao nhầm kiện", "Cần đối soát log mở tủ.", LockerId: locker.Id, LockerCompartmentId: comp1.Id, Category: "ParcelIssue"));
+
+        await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), created.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Investigating, Notes: "Đã nhận"));
+        var escalated = await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), created.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Escalated, Notes: "Chuyển Admin đối soát camera."));
+
+        var adminView = await service.GetIncidentAsync(admin.Id, nameof(UserRole.Administrator), escalated.Id);
+        Assert.NotNull(adminView.AllowedActions);
+        Assert.Contains("add_note", adminView.AllowedActions!);
+        Assert.Contains("reopen", adminView.AllowedActions!);
+        Assert.Contains("resolve", adminView.AllowedActions!);
+        Assert.Contains("assign_ticket", adminView.AllowedActions!);
+
+        var opView = await service.GetIncidentAsync(op1.Id, nameof(UserRole.LockerOperator), escalated.Id);
+        Assert.NotNull(opView.AllowedActions);
+        Assert.Empty(opView.AllowedActions!);
+        await Assert.ThrowsAsync<ForbiddenException>(() =>
+            service.AddActionAsync(op1.Id, nameof(UserRole.LockerOperator), escalated.Id, new AddIncidentActionRequest("Ghi chú trái phép")));
+
+        var afterAdminNote = await service.AddActionAsync(admin.Id, nameof(UserRole.Administrator), escalated.Id,
+            new AddIncidentActionRequest("Admin đã kiểm tra log mở tủ."));
+        Assert.Contains(afterAdminNote.Actions, a => a.ActionType == "NoteAdded" && a.Notes == "Admin đã kiểm tra log mở tủ.");
+        Assert.Equal(IncidentStatus.Escalated, afterAdminNote.Status);
+
+        var resolved = await service.UpdateStatusAsync(admin.Id, nameof(UserRole.Administrator), escalated.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Resolved, ResolutionSummary: "Đã xử lý hoàn tất."));
+        Assert.NotNull(resolved.AllowedActions);
+        Assert.Empty(resolved.AllowedActions!);
+        var opResolved = await service.GetIncidentAsync(op1.Id, nameof(UserRole.LockerOperator), resolved.Id);
+        Assert.NotNull(opResolved.AllowedActions);
+        Assert.Empty(opResolved.AllowedActions!);
+        await Assert.ThrowsAsync<ConflictException>(() =>
+            service.AddActionAsync(admin.Id, nameof(UserRole.Administrator), resolved.Id, new AddIncidentActionRequest("Sau khi đóng")));
+    }
+
+    [Fact]
+    public async Task GetOperationalIncidents_IncludeResolvedFalseExcludesResolved_WhileDefaultAndExplicitResolvedKeepCompatibility()
+    {
+        await using var db = CreateDbContext();
+        var clock = new MutableTimeProvider(BaseNow);
+        var (admin, op1, _, locker, comp1, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
+        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+
+        var incOpen = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
+            "Other", "Mới", "Chưa nhận", LockerId: locker.Id, Category: "Other"));
+        var incInvestigating = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
+            "Other", "Đang xử lý", "Đang kiểm tra", LockerId: locker.Id, Category: "Other"));
+        await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), incInvestigating.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
+
+        var incEscalated = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
+            "Other", "Chuyển cấp", "Cần Admin", LockerId: locker.Id, Category: "Other"));
+        await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), incEscalated.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Escalated, Notes: "Chuyển Admin"));
+
+        var incResolved = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
+            "Other", "Đã xong", "Hoàn tất", LockerId: locker.Id, LockerCompartmentId: comp1.Id, Category: "Other"));
+        await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), incResolved.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
+        await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), incResolved.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Resolved, ResolutionSummary: "Đã xử lý xong"));
+
+        var openOnly = await service.GetOperationalIncidentsAsync(admin.Id, nameof(UserRole.Administrator), status: null, includeResolved: false);
+        Assert.Equal(3, openOnly.Count);
+        Assert.DoesNotContain(openOnly, item => item.Status == IncidentStatus.Resolved);
+        Assert.Contains(openOnly, item => item.Id == incOpen.Id && item.Status == IncidentStatus.Open);
+        Assert.Contains(openOnly, item => item.Id == incInvestigating.Id && item.Status == IncidentStatus.Investigating);
+        Assert.Contains(openOnly, item => item.Id == incEscalated.Id && item.Status == IncidentStatus.Escalated);
+
+        var defaultAll = await service.GetOperationalIncidentsAsync(admin.Id, nameof(UserRole.Administrator), status: null);
+        Assert.Equal(4, defaultAll.Count);
+        Assert.Contains(defaultAll, item => item.Id == incResolved.Id && item.Status == IncidentStatus.Resolved);
+
+        var resolvedOnly = await service.GetOperationalIncidentsAsync(admin.Id, nameof(UserRole.Administrator), status: IncidentStatus.Resolved);
+        var resolvedItem = Assert.Single(resolvedOnly);
+        Assert.Equal(incResolved.Id, resolvedItem.Id);
+    }
+
     private sealed class LockDelayTimeProvider(DateTimeOffset initial) : TimeProvider
     {
         private DateTimeOffset _now = initial;

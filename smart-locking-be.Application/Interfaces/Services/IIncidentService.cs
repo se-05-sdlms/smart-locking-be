@@ -22,6 +22,7 @@ public interface IIncidentService
         string? type = null,
         Guid? assignedOperatorUserId = null,
         bool? requiresSiteVisit = null,
+        bool includeResolved = true,
         CancellationToken cancellationToken = default);
 
     Task<IncidentSummaryResponse> GetOperationalSummaryAsync(
