@@ -5,7 +5,6 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MQTTnet;
 using MQTTnet.Protocol;
-using System.Collections.Concurrent;
 using System.Text.Json;
 using smart_locking_be.Application.DTOs.Notifications;
 using smart_locking_be.Application.Interfaces.Services;
@@ -18,264 +17,12 @@ namespace smart_locking_be.Infrastructure.Services;
 public sealed class MqttLockerListenerService(
     IConfiguration configuration,
     IServiceScopeFactory serviceScopeFactory,
-    ILogger<MqttLockerListenerService> logger) : BackgroundService, ILockerDoorStatusHandler
+    ILogger<MqttLockerListenerService> logger) : BackgroundService
 {
-    private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> InMemoryLockerGates = new();
     private IMqttClient? _mqttClient;
-
-    public Task HandleDoorStatusAsync(
-        string deviceIdentifier,
-        int hardwareChannel,
-        string status,
-        CancellationToken cancellationToken = default) =>
-        HandleMessageAsync($"lockers/{deviceIdentifier}/doors/{hardwareChannel}/status", status, cancellationToken);
-
-    public async Task<SimulatedCloseResult> SimulateDeliveryCloseAsync(
-        Guid deliveryRequestId,
-        string guestSessionTokenHash,
-        string allowedLockerCode,
-        CancellationToken cancellationToken = default)
-    {
-        Guid lockerId;
-        using (var readScope = serviceScopeFactory.CreateScope())
-        {
-            var readDb = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            DeliveryRequest preCheck = await readDb.DeliveryRequests
-                .AsNoTracking()
-                .Include(item => item.Locker)
-                .Include(item => item.AllocatedCompartment)
-                .SingleOrDefaultAsync(item => item.Id == deliveryRequestId, cancellationToken)
-                ?? throw new NotFoundException(DeliveryErrorCodes.NotFound, "Delivery request not found.");
-
-            ValidateSimulationTarget(preCheck, guestSessionTokenHash, allowedLockerCode);
-
-            if (preCheck.Status == DeliveryRequestStatus.Deposited)
-            {
-                return await BuildDepositedReadOnlyResultAsync(readDb, preCheck, cancellationToken);
-            }
-
-            lockerId = preCheck.LockerId;
-        }
-
-        using var scope = serviceScopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        SemaphoreSlim? inMemoryGate = dbContext.Database.IsRelational()
-            ? null
-            : InMemoryLockerGates.GetOrAdd(lockerId, _ => new SemaphoreSlim(1, 1));
-        if (inMemoryGate is not null)
-        {
-            await inMemoryGate.WaitAsync(cancellationToken);
-        }
-
-        try
-        {
-            await using var tx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
-                ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
-                : null;
-            if (dbContext.Database.IsRelational())
-            {
-                await LockerAvailability.LockScopeAsync(dbContext, lockerId, cancellationToken);
-            }
-
-            DeliveryRequest deliveryRequest = await dbContext.DeliveryRequests
-                .Include(item => item.Locker)
-                .Include(item => item.SystemPolicy)
-                .Include(item => item.AllocatedCompartment)
-                .SingleOrDefaultAsync(item => item.Id == deliveryRequestId, cancellationToken)
-                ?? throw new NotFoundException(DeliveryErrorCodes.NotFound, "Delivery request not found.");
-
-            ValidateSimulationTarget(deliveryRequest, guestSessionTokenHash, allowedLockerCode);
-
-            if (deliveryRequest.Status == DeliveryRequestStatus.Deposited)
-            {
-                if (tx is not null) await tx.CommitAsync(cancellationToken);
-                return await BuildDepositedReadOnlyResultAsync(dbContext, deliveryRequest, cancellationToken);
-            }
-
-            if (deliveryRequest.Status != DeliveryRequestStatus.Allocated || !deliveryRequest.AllocatedCompartmentId.HasValue)
-            {
-                throw new ConflictException(
-                    DeliveryErrorCodes.InvalidState,
-                    $"Delivery request cannot simulate door close in state {deliveryRequest.Status}.");
-            }
-
-            LockerCompartment compartment = await dbContext.LockerCompartments
-                .SingleOrDefaultAsync(
-                    item => item.Id == deliveryRequest.AllocatedCompartmentId.Value &&
-                            item.LockerId == deliveryRequest.LockerId,
-                    cancellationToken)
-                ?? throw new ConflictException(
-                    DeliveryErrorCodes.InvalidState,
-                    "Allocated compartment was not found for this locker.");
-
-            LockerAccessEvent? sessionUnlock = await dbContext.LockerAccessEvents
-                .AsNoTracking()
-                .Where(item => item.DeliveryRequestId == deliveryRequest.Id &&
-                               item.LockerCompartmentId == compartment.Id &&
-                               item.AccessType == LockerAccessType.ShipperDropOff &&
-                               item.Result == LockerAccessResult.Succeeded)
-                .OrderByDescending(item => item.OccurredAt)
-                .ThenByDescending(item => item.Id)
-                .FirstOrDefaultAsync(cancellationToken);
-
-            if (sessionUnlock is null)
-            {
-                throw new ConflictException(
-                    DeliveryErrorCodes.InvalidState,
-                    "Delivery request has no active unlocked drop-off session for this compartment.");
-            }
-
-            bool supersededByOtherAccess = await dbContext.LockerAccessEvents
-                .AsNoTracking()
-                .AnyAsync(
-                    item => item.LockerCompartmentId == compartment.Id &&
-                            item.Result == LockerAccessResult.Succeeded &&
-                            item.Id != sessionUnlock.Id &&
-                            (item.DeliveryRequestId != deliveryRequest.Id ||
-                             item.AccessType != LockerAccessType.ShipperDropOff) &&
-                            item.OccurredAt >= sessionUnlock.OccurredAt,
-                    cancellationToken);
-
-            if (supersededByOtherAccess)
-            {
-                throw new ConflictException(
-                    DeliveryErrorCodes.InvalidState,
-                    "Compartment unlock session is no longer active for this delivery request.");
-            }
-
-            await scope.ServiceProvider.GetRequiredService<LockerConnectionMonitor>()
-                .RecordSignalAsync(deliveryRequest.Locker.DeviceIdentifier, LockerConnectionStatus.Online, cancellationToken);
-
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            bool doorChanged = false;
-            if (compartment.DoorStatus == DoorStatus.Closed)
-            {
-                doorChanged |= RecordDoorChangedTransition(
-                    dbContext, deliveryRequest.Locker.Id, compartment, DoorStatus.Open, now, now);
-            }
-
-            List<Func<CancellationToken, Task>> postCommitActions = [];
-            List<Incident> resolvedAlerts = [];
-            DoorStatus previousDoorStatus = compartment.DoorStatus;
-            doorChanged |= RecordDoorChangedTransition(
-                dbContext, deliveryRequest.Locker.Id, compartment, DoorStatus.Closed, now, now);
-
-            if (previousDoorStatus == DoorStatus.Open)
-            {
-                await scope.ServiceProvider.GetRequiredService<IDeliveryRequestService>()
-                    .FinalizeDropOffAsync(deliveryRequest.Id, now, cancellationToken, postCommitActions);
-                resolvedAlerts = await ResolveDoorOpenAlertsUnderLockAsync(
-                    dbContext, compartment.Id, compartment.Code, now, cancellationToken);
-            }
-
-            await dbContext.SaveChangesAsync(cancellationToken);
-            if (tx is not null) await tx.CommitAsync(cancellationToken);
-
-            foreach (Func<CancellationToken, Task> postCommit in postCommitActions)
-            {
-                await postCommit(cancellationToken);
-            }
-
-            await PublishDoorAndAlertNotificationsAsync(
-                scope.ServiceProvider,
-                deliveryRequest.Locker.Id,
-                compartment,
-                doorChanged,
-                resolvedAlerts,
-                now,
-                cancellationToken);
-
-            logger.LogInformation(
-                "[DEV MQTT SIM] Locker '{DeviceId}' - compartment {Channel} simulated CLOSED for DeliveryRequest {DeliveryRequestId} -> {Status}",
-                deliveryRequest.Locker.DeviceIdentifier,
-                compartment.HardwareChannel,
-                deliveryRequest.Id,
-                deliveryRequest.Status);
-
-            if (deliveryRequest.Status == DeliveryRequestStatus.Expired &&
-                deliveryRequest.FailureCode == DeliveryRequestFailureCode.ReservationExpired)
-            {
-                throw new GoneException(
-                    DeliveryErrorCodes.SessionExpired,
-                    "Compartment reservation has expired.");
-            }
-
-            Guid? parcelId = await dbContext.Parcels
-                .AsNoTracking()
-                .Where(item => item.DeliveryRequestId == deliveryRequest.Id)
-                .Select(item => (Guid?)item.Id)
-                .SingleOrDefaultAsync(cancellationToken);
-
-            return new SimulatedCloseResult(
-                deliveryRequest.Id,
-                deliveryRequest.Locker.Code,
-                compartment.Code,
-                deliveryRequest.Status.ToString(),
-                parcelId,
-                deliveryRequest.DepositedAt,
-                AlreadyDeposited: false);
-        }
-        finally
-        {
-            inMemoryGate?.Release();
-        }
-    }
-
-    private static void ValidateSimulationTarget(
-        DeliveryRequest deliveryRequest,
-        string guestSessionTokenHash,
-        string allowedLockerCode)
-    {
-        if (!string.Equals(deliveryRequest.GuestSessionTokenHash, guestSessionTokenHash, StringComparison.Ordinal))
-        {
-            throw new UnauthorizedException(
-                AuthErrorCodes.InvalidGuestSession,
-                "Guest session token is invalid.");
-        }
-
-        if (!string.Equals(deliveryRequest.Locker.Code, allowedLockerCode, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new ForbiddenException(
-                "dev_simulator/locker_not_allowed",
-                $"Dev door-close simulation is restricted to locker {allowedLockerCode}.");
-        }
-
-        if (string.IsNullOrWhiteSpace(deliveryRequest.Locker.DeviceIdentifier))
-        {
-            throw new ConflictException(
-                LockerErrorCodes.NotOperational,
-                "Locker device identifier is not configured.");
-        }
-    }
-
-    private static async Task<SimulatedCloseResult> BuildDepositedReadOnlyResultAsync(
-        ApplicationDbContext dbContext,
-        DeliveryRequest deliveryRequest,
-        CancellationToken cancellationToken)
-    {
-        Guid? existingParcelId = await dbContext.Parcels
-            .AsNoTracking()
-            .Where(item => item.DeliveryRequestId == deliveryRequest.Id)
-            .Select(item => (Guid?)item.Id)
-            .SingleOrDefaultAsync(cancellationToken);
-
-        return new SimulatedCloseResult(
-            deliveryRequest.Id,
-            deliveryRequest.Locker.Code,
-            deliveryRequest.AllocatedCompartment?.Code,
-            DeliveryRequestStatus.Deposited.ToString(),
-            existingParcelId,
-            deliveryRequest.DepositedAt,
-            AlreadyDeposited: true);
-    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (bool.TryParse(configuration["Mqtt:Simulate"], out bool simulate) && simulate)
-        {
-            logger.LogInformation("[MQTT LISTENER] 'Mqtt:Simulate' is enabled. MQTT broker connection is disabled.");
-            return;
-        }
         string host = configuration["Mqtt:Host"]?.Trim() ?? string.Empty;
         if (string.IsNullOrEmpty(host))
         {
@@ -459,8 +206,24 @@ public sealed class MqttLockerListenerService(
         }
 
         DoorStatus previousDoorStatus = compartment.DoorStatus;
-        bool doorChanged = RecordDoorChangedTransition(
-            dbContext, locker.Id, compartment, doorStatus, occurredAt, now);
+        compartment.DoorStatusObservedAt = occurredAt;
+        if (previousDoorStatus != doorStatus)
+        {
+            compartment.DoorStatus = doorStatus;
+            compartment.UpdatedAt = now;
+            dbContext.LockerEvents.Add(new LockerEvent
+            {
+                Id = Guid.NewGuid(),
+                LockerId = locker.Id,
+                LockerCompartmentId = compartment.Id,
+                EventType = LockerEventType.DoorChanged,
+                PreviousValue = previousDoorStatus.ToString(),
+                NewValue = doorStatus.ToString(),
+                Severity = LockerEventSeverity.Info,
+                OccurredAt = occurredAt,
+                ReceivedAt = now
+            });
+        }
 
         List<Incident> resolvedAlerts = [];
         List<Func<CancellationToken, Task>> postCommitActions = [];
@@ -478,81 +241,25 @@ public sealed class MqttLockerListenerService(
             await postCommit(cancellationToken);
         }
 
-        await PublishDoorAndAlertNotificationsAsync(
-            scope.ServiceProvider,
-            locker.Id,
-            compartment,
-            doorChanged,
-            resolvedAlerts,
-            now,
-            cancellationToken);
-
-        logger.LogInformation("[MQTT IN] Locker '{DeviceId}' - compartment {Channel} -> door: {Status} (online)",
-            deviceIdentifier, channel, doorStatus);
-    }
-
-    private static bool RecordDoorChangedTransition(
-        ApplicationDbContext dbContext,
-        Guid lockerId,
-        LockerCompartment compartment,
-        DoorStatus doorStatus,
-        DateTimeOffset occurredAt,
-        DateTimeOffset now)
-    {
-        DoorStatus previousDoorStatus = compartment.DoorStatus;
-        compartment.DoorStatusObservedAt = occurredAt;
-        if (previousDoorStatus == doorStatus)
-        {
-            return false;
-        }
-
-        compartment.DoorStatus = doorStatus;
-        compartment.UpdatedAt = now;
-        dbContext.LockerEvents.Add(new LockerEvent
-        {
-            Id = Guid.NewGuid(),
-            LockerId = lockerId,
-            LockerCompartmentId = compartment.Id,
-            EventType = LockerEventType.DoorChanged,
-            PreviousValue = previousDoorStatus.ToString(),
-            NewValue = doorStatus.ToString(),
-            Severity = LockerEventSeverity.Info,
-            OccurredAt = occurredAt,
-            ReceivedAt = now
-        });
-        return true;
-    }
-
-    private static async Task PublishDoorAndAlertNotificationsAsync(
-        IServiceProvider services,
-        Guid lockerId,
-        LockerCompartment compartment,
-        bool doorChanged,
-        IReadOnlyList<Incident> resolvedAlerts,
-        DateTimeOffset now,
-        CancellationToken cancellationToken)
-    {
-        if (!doorChanged && resolvedAlerts.Count == 0)
-        {
-            return;
-        }
-
-        var notifier = services.GetRequiredService<IOperationsRealtimeNotifier>();
+        var notifier = scope.ServiceProvider.GetRequiredService<IOperationsRealtimeNotifier>();
         foreach (Incident alert in resolvedAlerts)
         {
-            RealtimeEvent statusEvent = new("IncidentUpdated", alert.Id, lockerId,
+            RealtimeEvent statusEvent = new("IncidentUpdated", alert.Id, locker.Id,
                 IncidentStatus.Resolved.ToString(), alert.Title, now);
-            await notifier.PublishToLockerAsync(lockerId, statusEvent, cancellationToken);
+            await notifier.PublishToLockerAsync(locker.Id, statusEvent, cancellationToken);
             if (alert.AssignedOperatorUserId.HasValue)
             {
                 await notifier.PublishToUserAsync(alert.AssignedOperatorUserId.Value, statusEvent, cancellationToken);
             }
         }
-        if (doorChanged)
+        if (previousDoorStatus != doorStatus)
         {
-            await notifier.PublishToLockerAsync(lockerId, new RealtimeEvent("LockerDoorChanged", compartment.Id,
-                lockerId, compartment.DoorStatus.ToString(), compartment.Code, now), cancellationToken);
+            await notifier.PublishToLockerAsync(locker.Id, new RealtimeEvent("LockerDoorChanged", compartment.Id,
+                locker.Id, doorStatus.ToString(), compartment.Code, now), cancellationToken);
         }
+
+        logger.LogInformation("[MQTT IN] Locker '{DeviceId}' - compartment {Channel} -> door: {Status} (online)",
+            deviceIdentifier, channel, doorStatus);
     }
 
     private async Task RecordDeviceAlertAsync(string deviceIdentifier, string payload, CancellationToken cancellationToken)

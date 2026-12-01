@@ -139,9 +139,7 @@ public static class DependencyInjection
         services.AddScoped<IOperatorCoverageService, OperatorCoverageService>();
         services.AddHostedService<OperatorCoverageWorker>();
 
-        services.AddSingleton<MqttLockerListenerService>();
-        services.AddSingleton<ILockerDoorStatusHandler>(provider => provider.GetRequiredService<MqttLockerListenerService>());
-        services.AddHostedService(provider => provider.GetRequiredService<MqttLockerListenerService>());
+        services.AddHostedService<MqttLockerListenerService>();
         services.AddHostedService<DoorOpenAlertWorker>();
         services.AddScoped<LockerConnectionMonitor>();
         if (configuration.GetValue<bool>("LockerMonitoring:Enabled"))
