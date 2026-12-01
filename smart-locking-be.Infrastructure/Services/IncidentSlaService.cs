@@ -13,7 +13,7 @@ public sealed record IncidentSlaRunResult(int Warned, int Escalated);
 
 /// <summary>
 /// SLA Escalation Monitor (SRS NSF-10, UC-16): cảnh báo ở 80% hạn và tự escalate incident quá hạn lên Administrator.
-/// Mỗi incident chỉ bị escalate một lần: Status chuyển sang Escalated nên các lần chạy sau bỏ qua.
+/// Mỗi mốc SLA chỉ chuyển cấp một lần cho mỗi sự cố.
 /// </summary>
 public sealed class IncidentSlaService(
     ApplicationDbContext dbContext,
@@ -49,7 +49,6 @@ public sealed class IncidentSlaService(
             return new IncidentSlaRunResult(0, 0);
         }
 
-        DateTimeOffset now = timeProvider.GetUtcNow();
         double warningFraction = Math.Clamp(settings.WarningPercent, 1, 99) / 100d;
         var openCandidates = await dbContext.Incidents
             .AsNoTracking()
@@ -87,6 +86,7 @@ public sealed class IncidentSlaService(
                 continue;
             }
 
+            DateTimeOffset now = timeProvider.GetUtcNow();
             SystemPolicy? policy = await dbContext.SystemPolicies.AsNoTracking().SingleOrDefaultAsync(item => item.IsActive &&
                 item.EffectiveFrom <= now && (item.EffectiveTo == null || now < item.EffectiveTo), cancellationToken);
             IncidentPriority priority = GetPriority(incident.Type);
@@ -96,29 +96,31 @@ public sealed class IncidentSlaService(
             TimeSpan resolveLimit = TimeSpan.FromMinutes(targets.ResolveMinutes);
             bool awaitingAcknowledge = incident.Status == IncidentStatus.Open && incident.AcknowledgedAt is null;
 
-            string? breach = null;
+            (string Action, string Reason)? breach = null;
             if (awaitingAcknowledge && sinceCreated >= acknowledgeLimit)
             {
-                breach = $"Quá hạn tiếp nhận {targets.AcknowledgeMinutes} phút (mức {priority})";
+                breach = (IncidentSlaEscalations.AcknowledgeBreach,
+                    $"Quá hạn tiếp nhận {targets.AcknowledgeMinutes} phút (mức {priority})");
             }
             else if (sinceCreated >= resolveLimit)
             {
-                breach = $"Quá hạn giải quyết {targets.ResolveMinutes} phút (mức {priority})";
+                breach = (IncidentSlaEscalations.ResolveBreach,
+                    $"Quá hạn giải quyết {targets.ResolveMinutes} phút (mức {priority})");
             }
 
-            if (breach is not null)
+            if (breach is { } overdue && !await HasRecordedBreachAsync(incident, overdue.Action, cancellationToken))
             {
-                await EscalateUnderLockAsync(incident, breach, now, cancellationToken);
+                await EscalateUnderLockAsync(incident, overdue.Reason, overdue.Action, now, cancellationToken);
                 escalated++;
                 publishedEscalation = incident;
             }
-            else if (awaitingAcknowledge && sinceCreated >= acknowledgeLimit * warningFraction &&
+            else if (awaitingAcknowledge && sinceCreated < acknowledgeLimit && sinceCreated >= acknowledgeLimit * warningFraction &&
                      await WarnAsync(incident, AcknowledgeWarningType,
                          $"Sự cố '{incident.Title}' sắp quá hạn tiếp nhận ({priority}).", now, cancellationToken))
             {
                 warned++;
             }
-            else if (sinceCreated >= resolveLimit * warningFraction &&
+            else if (sinceCreated < resolveLimit && sinceCreated >= resolveLimit * warningFraction &&
                      await WarnAsync(incident, ResolveWarningType,
                          $"Sự cố '{incident.Title}' sắp quá hạn giải quyết ({priority}).", now, cancellationToken))
             {
@@ -135,8 +137,25 @@ public sealed class IncidentSlaService(
         return new IncidentSlaRunResult(warned, escalated);
     }
 
-    private async Task EscalateUnderLockAsync(Incident incident, string reason, DateTimeOffset now, CancellationToken cancellationToken)
+    private Task<bool> HasRecordedBreachAsync(Incident incident, string breachAction, CancellationToken cancellationToken)
     {
+        DateTimeOffset? acknowledgedAt = incident.AcknowledgedAt;
+        return IncidentSlaEscalations.Recorded(dbContext).AnyAsync(action => action.IncidentId == incident.Id &&
+            (action.ActionType == breachAction ||
+             (action.ActionType == "StatusChanged" && (breachAction == IncidentSlaEscalations.AcknowledgeBreach
+                 ? action.FromStatus == IncidentStatus.Open && (acknowledgedAt == null || acknowledgedAt >= action.CreatedAt)
+                 : action.FromStatus == IncidentStatus.Investigating ||
+                   (action.FromStatus == IncidentStatus.Open && acknowledgedAt < action.CreatedAt)))),
+            cancellationToken);
+    }
+
+    private async Task EscalateUnderLockAsync(Incident incident, string reason, string breachAction, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        DateTimeOffset? lastAssignmentAt = await dbContext.IncidentActions
+            .Where(action => action.IncidentId == incident.Id && action.ActionType == "OperatorAssigned")
+            .MaxAsync(action => (DateTimeOffset?)action.CreatedAt, cancellationToken);
+        now = IncidentSlaEscalations.After(now, lastAssignmentAt);
+        now = IncidentSlaEscalations.After(now, incident.EscalatedAt);
         IncidentStatus previous = incident.Status;
         incident.Status = IncidentStatus.Escalated;
         incident.WorkflowStage = IncidentWorkflowStage.EscalatedToAdmin;
@@ -147,7 +166,7 @@ public sealed class IncidentSlaService(
             Id = Guid.NewGuid(),
             IncidentId = incident.Id,
             ActionByUserId = null,
-            ActionType = "StatusChanged",
+            ActionType = breachAction,
             FromStatus = previous,
             ToStatus = IncidentStatus.Escalated,
             Notes = $"Tự động chuyển cấp xử lý: {reason}",
@@ -158,7 +177,7 @@ public sealed class IncidentSlaService(
         {
             Id = Guid.NewGuid(),
             ActorUserId = null,
-            Action = "Incident.SlaEscalated",
+            Action = IncidentSlaEscalations.AuditAction,
             EntityType = nameof(Incident),
             EntityId = incident.Id,
             Result = AuditLogResult.Succeeded,

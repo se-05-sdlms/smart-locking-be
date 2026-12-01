@@ -485,11 +485,18 @@ public sealed class IncidentDispatchWorkflowUnitTests
             CreatedAt = now,
             UpdatedAt = now
         };
-        var comp1 = new LockerCompartment { Id = Guid.NewGuid(), LockerId = locker.Id, Code = "C01", HardwareChannel = 1, OperationalStatus = LockerCompartmentOperationalStatus.Operational, CreatedAt = now, UpdatedAt = now };
-        var comp2 = new LockerCompartment { Id = Guid.NewGuid(), LockerId = locker.Id, Code = "C02", HardwareChannel = 2, OperationalStatus = LockerCompartmentOperationalStatus.Operational, CreatedAt = now, UpdatedAt = now };
+        var comp1 = new LockerCompartment { Id = Guid.NewGuid(), LockerId = locker.Id, Code = "C01", HardwareCode = "C01", HardwareChannel = 1, OperationalStatus = LockerCompartmentOperationalStatus.Operational, CreatedAt = now, UpdatedAt = now };
+        var comp2 = new LockerCompartment { Id = Guid.NewGuid(), LockerId = locker.Id, Code = "C02", HardwareCode = "C02", HardwareChannel = 2, OperationalStatus = LockerCompartmentOperationalStatus.Operational, CreatedAt = now, UpdatedAt = now };
         db.Lockers.Add(locker);
         db.LockerCompartments.AddRange(comp1, comp2);
-        db.OperatorAssignments.Add(new OperatorAssignment { Id = Guid.NewGuid(), LockerId = locker.Id, OperatorUserId = op1.Id, AssignedAt = now.AddDays(-1) });
+        db.OperatorAssignments.Add(new OperatorAssignment
+        {
+            Id = Guid.NewGuid(),
+            LockerId = locker.Id,
+            OperatorUserId = op1.Id,
+            AssignedByUserId = admin.Id,
+            AssignedAt = now.AddDays(-1)
+        });
 
         User MakeResident(string phone, string name)
         {
@@ -1952,6 +1959,218 @@ public sealed class IncidentDispatchWorkflowUnitTests
         var resolvedOnly = await service.GetOperationalIncidentsAsync(admin.Id, nameof(UserRole.Administrator), status: IncidentStatus.Resolved);
         var resolvedItem = Assert.Single(resolvedOnly);
         Assert.Equal(incResolved.Id, resolvedItem.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OperatorClaimsAutomaticEscalation_ThenOnlyTheOtherSlaMilestoneCanEscalate(bool requiresSiteVisit)
+    {
+        await using var db = CreateDbContext();
+        var clock = new MutableTimeProvider(BaseNow);
+        var (admin, op1, op2, locker, _, _, resident, _, _) = SeedScenario(db, BaseNow);
+        var settings = Options.Create(new IncidentSlaOptions
+        {
+            Low = new SlaTargets { AcknowledgeMinutes = 10, ResolveMinutes = 20 },
+            Critical = new SlaTargets { AcknowledgeMinutes = 10, ResolveMinutes = 20 }
+        });
+        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, settings);
+        var sla = new IncidentSlaService(db, settings, clock);
+        const string operatorRole = nameof(UserRole.LockerOperator);
+        var incident = await service.CreateResidentIncidentAsync(resident.Id, new CreateIncidentRequest(
+            requiresSiteVisit ? "Locker" : "Other", "Sự cố quá hạn", "Đang chờ hỗ trợ", LockerId: locker.Id,
+            Category: requiresSiteVisit ? "LockerMalfunction" : "Other"));
+        Guid? dispatchId = (await service.GetIncidentAsync(op1.Id, operatorRole, incident.Id)).ActiveDispatch?.Id;
+        Assert.Equal(requiresSiteVisit, dispatchId.HasValue);
+
+        clock.Advance(TimeSpan.FromMinutes(11));
+        Assert.Equal(1, (await sla.RunAsync()).Escalated);
+        var queue = await service.GetOperationalIncidentsAsync(op1.Id, operatorRole, status: null, awaitingAcknowledgement: true);
+        Assert.Equal(IncidentStatus.Escalated, Assert.Single(queue).Status);
+        Assert.Equal(queue.Count, (await service.GetOperationalSummaryAsync(op1.Id, operatorRole)).AwaitingAcknowledgement);
+        Assert.Empty(await service.GetOperationalIncidentsAsync(op2.Id, operatorRole, status: null, awaitingAcknowledgement: true));
+        Assert.Single(db.Notifications.Where(n => n.UserId == admin.Id && n.Type == "IncidentEscalated"));
+        if (dispatchId.HasValue)
+        {
+            Assert.Equal(LockerDispatchStatus.Queued, (await db.LockerDispatches.FindAsync(dispatchId.Value))!.Status);
+        }
+
+        var detail = await service.GetIncidentAsync(op1.Id, operatorRole, incident.Id);
+        Assert.Equal(new[] { "acknowledge" }, detail.AllowedActions);
+        Assert.NotNull(detail.SlaEscalationId);
+        var firstClaim = new UpdateIncidentStatusRequest(IncidentStatus.Investigating, ExpectedSlaEscalationId: detail.SlaEscalationId);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var claimed = await service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id, firstClaim);
+        Assert.Equal(op1.Id, claimed.AssignedOperatorUserId);
+        Assert.Equal(dispatchId, claimed.ActiveDispatch?.Id);
+        Assert.NotNull(claimed.AcknowledgedAt);
+        Assert.Null(claimed.SlaEscalationId);
+        Assert.Contains(claimed.Actions, a => a.ActionType == "StatusChanged" && a.ToStatus == IncidentStatus.Escalated);
+        Assert.Empty(await service.GetOperationalIncidentsAsync(op1.Id, operatorRole, status: null, awaitingAcknowledgement: true));
+        Assert.Equal(IncidentStatus.Investigating,
+            (await service.GetIncidentAsync(admin.Id, nameof(UserRole.Administrator), incident.Id)).Status);
+        await Assert.ThrowsAsync<ConflictException>(() => service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id, firstClaim));
+
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(new IncidentSlaRunResult(1, 0), await sla.RunAsync());
+        clock.Advance(TimeSpan.FromMinutes(4));
+        Assert.Equal(1, (await sla.RunAsync()).Escalated);
+        detail = await service.GetIncidentAsync(op1.Id, operatorRole, incident.Id);
+        Assert.NotNull(detail.SlaEscalationId);
+        Assert.NotEqual(firstClaim.ExpectedSlaEscalationId, detail.SlaEscalationId);
+        await Assert.ThrowsAsync<ConflictException>(() => service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id, firstClaim));
+
+        var resumed = await service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id,
+            firstClaim with { ExpectedSlaEscalationId = detail.SlaEscalationId });
+        Assert.Equal(claimed.AcknowledgedAt, resumed.AcknowledgedAt);
+        Assert.Equal(dispatchId, resumed.ActiveDispatch?.Id);
+        Assert.Equal(new IncidentSlaRunResult(0, 0), await sla.RunAsync());
+        Assert.Equal(2, await db.Notifications.CountAsync(n => n.UserId == admin.Id && n.Type == "IncidentEscalated"));
+        await service.AddActionAsync(op1.Id, operatorRole, incident.Id, new AddIncidentActionRequest("Đã kiểm tra"));
+        var resolved = await service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Resolved, ResolutionSummary: "Đã xử lý xong"));
+        Assert.Equal(IncidentStatus.Resolved, resolved.Status);
+        if (dispatchId.HasValue)
+        {
+            Assert.Equal(LockerDispatchStatus.Cancelled, (await db.LockerDispatches.FindAsync(dispatchId.Value))!.Status);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyAutomaticEscalationIsClaimable_ManualEscalationAndStalePermissionAreNot()
+    {
+        await using var db = CreateDbContext();
+        var clock = new MutableTimeProvider(BaseNow);
+        var (admin, op1, op2, locker, _, _, resident, _, _) = SeedScenario(db, BaseNow);
+        var settings = Options.Create(new IncidentSlaOptions { Low = new SlaTargets { AcknowledgeMinutes = 10, ResolveMinutes = 20 } });
+        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, settings);
+        const string operatorRole = nameof(UserRole.LockerOperator);
+        const string adminRole = nameof(UserRole.Administrator);
+        var incident = await service.CreateResidentIncidentAsync(resident.Id,
+            new CreateIncidentRequest("Other", "Đã quá hạn", "Đang chờ hỗ trợ", LockerId: locker.Id, Category: "Other"));
+        db.OperatorAssignments.Add(new OperatorAssignment
+        {
+            Id = Guid.NewGuid(), LockerId = locker.Id, OperatorUserId = op2.Id, AssignedByUserId = admin.Id, AssignedAt = BaseNow
+        });
+        await db.SaveChangesAsync();
+        await service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id, new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
+        clock.Advance(TimeSpan.FromMinutes(21));
+        var sla = new IncidentSlaService(db, settings, clock);
+        Assert.Equal(1, (await sla.RunAsync()).Escalated);
+        var historicalAction = await db.IncidentActions.SingleAsync(a => a.IncidentId == incident.Id && a.ToStatus == IncidentStatus.Escalated);
+        historicalAction.ActionType = "StatusChanged";
+        historicalAction.Notes = "Legacy text is intentionally unrelated";
+        await db.SaveChangesAsync();
+
+        var detail = await service.GetIncidentAsync(op1.Id, operatorRole, incident.Id);
+        Assert.Equal(historicalAction.Id, detail.SlaEscalationId);
+        var claim = new UpdateIncidentStatusRequest(IncidentStatus.Investigating, ExpectedSlaEscalationId: detail.SlaEscalationId);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.AssignOperatorAsync(admin.Id, incident.Id, new AssignIncidentOperatorRequest(op2.Id));
+        Assert.Null((await service.GetIncidentAsync(op1.Id, operatorRole, incident.Id)).SlaEscalationId);
+        await Assert.ThrowsAsync<ConflictException>(() => service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id, claim));
+        var assignment = await db.OperatorAssignments.SingleAsync(a => a.OperatorUserId == op1.Id);
+        assignment.RevokedAt = clock.GetUtcNow();
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<NotFoundException>(() => service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id, claim));
+
+        var resumed = await service.UpdateStatusAsync(op2.Id, operatorRole, incident.Id, claim);
+        Assert.Equal(BaseNow, resumed.AcknowledgedAt);
+        Assert.Equal(new IncidentSlaRunResult(0, 0), await sla.RunAsync());
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.UpdateStatusAsync(admin.Id, adminRole, incident.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Escalated, Notes: "Cần Admin kiểm tra"));
+        Assert.Null((await service.GetIncidentAsync(op2.Id, operatorRole, incident.Id)).SlaEscalationId);
+        Assert.Empty(await service.GetOperationalIncidentsAsync(op2.Id, operatorRole, status: null, awaitingAcknowledgement: true));
+        await Assert.ThrowsAsync<ConflictException>(() => service.UpdateStatusAsync(op2.Id, operatorRole, incident.Id, claim));
+        await Assert.ThrowsAsync<ForbiddenException>(() => service.UpdateStatusAsync(op2.Id, operatorRole, incident.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Resolved, ResolutionSummary: "Không có quyền")));
+    }
+
+    [Fact]
+    public async Task OperatorSlaQueue_UsesWriteOrderWhenAssignmentsShareTheSlaClockTime()
+    {
+        await using var db = CreateDbContext();
+        var clock = new MutableTimeProvider(BaseNow);
+        var (admin, op1, op2, locker, _, _, resident, _, _) = SeedScenario(db, BaseNow);
+        db.OperatorAssignments.Add(new OperatorAssignment
+        {
+            Id = Guid.NewGuid(), LockerId = locker.Id, OperatorUserId = op2.Id, AssignedByUserId = admin.Id, AssignedAt = BaseNow
+        });
+        await db.SaveChangesAsync();
+        var settings = Options.Create(new IncidentSlaOptions());
+        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, settings);
+        const string opRole = nameof(UserRole.LockerOperator);
+        var incident = await service.CreateResidentIncidentAsync(resident.Id,
+            new CreateIncidentRequest("Other", "Trình tự phân công", "Kiểm tra SLA", LockerId: locker.Id, Category: "Other"));
+        clock.Advance(TimeSpan.FromHours(9));
+        await service.AssignOperatorAsync(admin.Id, incident.Id, new AssignIncidentOperatorRequest(op1.Id));
+        Assert.Equal(1, (await new IncidentSlaService(db, settings, clock).RunAsync()).Escalated);
+
+        var queue = await service.GetOperationalIncidentsAsync(op2.Id, opRole, status: null, awaitingAcknowledgement: true);
+        Assert.Equal(incident.Id, Assert.Single(queue).Id);
+        Assert.Equal(1, (await service.GetOperationalSummaryAsync(op2.Id, opRole)).AwaitingAcknowledgement);
+        var detail = await service.GetIncidentAsync(op2.Id, opRole, incident.Id);
+        Assert.NotNull(detail.SlaEscalationId);
+
+        await service.AssignOperatorAsync(admin.Id, incident.Id, new AssignIncidentOperatorRequest(op1.Id));
+        Assert.Empty(await service.GetOperationalIncidentsAsync(op2.Id, opRole, status: null, awaitingAcknowledgement: true));
+        Assert.Equal(0, (await service.GetOperationalSummaryAsync(op2.Id, opRole)).AwaitingAcknowledgement);
+        var staleClaim = new UpdateIncidentStatusRequest(IncidentStatus.Investigating,
+            ExpectedSlaEscalationId: detail.SlaEscalationId);
+        await Assert.ThrowsAsync<ConflictException>(() => service.UpdateStatusAsync(op2.Id, opRole, incident.Id, staleClaim));
+    }
+
+    [Fact]
+    public async Task PostgreSqlConcurrentAdminAndOperatorAcceptance_RecordsOneTransition()
+    {
+        string? connection = Environment.GetEnvironmentVariable("BOXORA_TEST_PG_CONNECTION");
+        if (string.IsNullOrWhiteSpace(connection))
+        {
+            return;
+        }
+
+        var dbOptions = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options;
+        await using var setup = new ApplicationDbContext(dbOptions);
+        await setup.Database.MigrateAsync();
+        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        var (admin, op, _, locker, _, _, resident, _, _) = SeedScenario(setup, clock.GetUtcNow());
+        var settings = Options.Create(new IncidentSlaOptions());
+        var setupService = new IncidentService(setup, clock, new Sha256TokenHashService(), null, settings);
+        const string opRole = nameof(UserRole.LockerOperator);
+        var incident = await setupService.CreateResidentIncidentAsync(resident.Id,
+            new CreateIncidentRequest("Other", "SLA race", "Acknowledge race", LockerId: locker.Id, Category: "Other"));
+        clock.Advance(TimeSpan.FromHours(9));
+        var assigned = await setupService.AssignOperatorAsync(admin.Id, incident.Id, new AssignIncidentOperatorRequest(op.Id));
+        Assert.Equal(1, (await new IncidentSlaService(setup, settings, clock).RunAsync()).Escalated);
+        var detail = await setupService.GetIncidentAsync(op.Id, opRole, incident.Id);
+        Assert.NotNull(detail.SlaEscalationId);
+        Assert.True(detail.EscalatedAt > assigned.UpdatedAt);
+        var queue = await setupService.GetOperationalIncidentsAsync(op.Id, opRole, status: null, awaitingAcknowledgement: true);
+        Assert.Equal(incident.Id, Assert.Single(queue).Id);
+        Assert.Equal(1, (await setupService.GetOperationalSummaryAsync(op.Id, opRole)).AwaitingAcknowledgement);
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        await using var adminDb = new ApplicationDbContext(dbOptions);
+        await using var opDb = new ApplicationDbContext(dbOptions);
+        var adminService = new IncidentService(adminDb, clock, new Sha256TokenHashService(), null, settings);
+        var opService = new IncidentService(opDb, clock, new Sha256TokenHashService(), null, settings);
+        var opClaim = new UpdateIncidentStatusRequest(IncidentStatus.Investigating, ExpectedSlaEscalationId: detail.SlaEscalationId);
+        var adminClaim = adminService.UpdateStatusAsync(admin.Id, nameof(UserRole.Administrator), incident.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
+        var opResult = Record.ExceptionAsync(() => opService.UpdateStatusAsync(op.Id, opRole, incident.Id, opClaim));
+        await Task.WhenAll(adminClaim, opResult);
+        Assert.Equal(IncidentStatus.Investigating, (await adminClaim).Status);
+        Exception? rejected = await opResult;
+        if (rejected is not null)
+        {
+            Assert.IsType<ConflictException>(rejected);
+        }
+
+        var action = await setup.IncidentActions.AsNoTracking().SingleAsync(a => a.IncidentId == incident.Id &&
+            a.FromStatus == IncidentStatus.Escalated && a.ToStatus == IncidentStatus.Investigating);
+        Assert.Equal(rejected is null ? op.Id : admin.Id, action.ActionByUserId);
+        Assert.Equal(IncidentStatus.Investigating, (await setupService.GetIncidentAsync(op.Id, opRole, incident.Id)).Status);
     }
 
     private sealed class LockDelayTimeProvider(DateTimeOffset initial) : TimeProvider

@@ -255,12 +255,19 @@ public sealed class IncidentService(
         Guid? assignedOperatorUserId = null,
         bool? requiresSiteVisit = null,
         bool includeResolved = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool awaitingAcknowledgement = false)
     {
         DateTimeOffset now = timeProvider.GetUtcNow();
         SlaPolicyContext slaContext = await LoadSlaContextAsync(now, cancellationToken);
 
         IQueryable<Incident> query = ScopeOperational(userId, role).AsNoTracking();
+        if (awaitingAcknowledgement)
+        {
+            IQueryable<IncidentAction> claimable = ClaimableSlaEscalations(userId, role);
+            query = query.Where(incident => incident.Status == IncidentStatus.Open ||
+                claimable.Any(action => action.IncidentId == incident.Id));
+        }
         if (status.HasValue)
         {
             query = query.Where(incident => incident.Status == status);
@@ -301,6 +308,7 @@ public sealed class IncidentService(
     {
         DateTimeOffset now = timeProvider.GetUtcNow();
         SlaPolicyContext slaContext = await LoadSlaContextAsync(now, cancellationToken);
+        IQueryable<IncidentAction> claimable = ClaimableSlaEscalations(userId, role);
 
         var rows = await ScopeOperational(userId, role)
             .AsNoTracking()
@@ -311,7 +319,8 @@ public sealed class IncidentService(
                 incident.WorkflowStage,
                 incident.AcknowledgedAt,
                 incident.AssignedOperatorUserId,
-                incident.CreatedAt
+                incident.CreatedAt,
+                CanClaimSlaEscalation = claimable.Any(action => action.IncidentId == incident.Id)
             })
             .ToListAsync(cancellationToken);
 
@@ -341,7 +350,9 @@ public sealed class IncidentService(
             }
         }
 
-        return new IncidentSummaryResponse(rows.Count, open, investigating, queued, enRoute, onSite, escalated, resolved, overdue);
+        int awaitingAcknowledgement = open + rows.Count(row => row.CanClaimSlaEscalation);
+        return new IncidentSummaryResponse(rows.Count, open, investigating, queued, enRoute, onSite,
+            escalated, resolved, overdue, awaitingAcknowledgement);
     }
 
     public async Task<IncidentDetailResponse> GetIncidentAsync(
@@ -448,20 +459,32 @@ public sealed class IncidentService(
         await ExecuteWithLockerLockOptionalAsync(lockerId, async ct =>
         {
             incident = await FindOperationalIncidentAsync(userId, role, incidentId, ct);
-            if (incident.Status == request.Status)
+            if (incident.Status == request.Status && !request.ExpectedSlaEscalationId.HasValue)
             {
                 return;
             }
-            if (incident.Status == IncidentStatus.Escalated && role != nameof(UserRole.Administrator))
+            bool claimsSlaEscalation = request.Status == IncidentStatus.Investigating &&
+                request.ExpectedSlaEscalationId is Guid escalationId &&
+                await ClaimableSlaEscalations(userId, role).AnyAsync(
+                    action => action.IncidentId == incident.Id && action.Id == escalationId, ct);
+            if (request.ExpectedSlaEscalationId.HasValue && !claimsSlaEscalation)
+            {
+                throw new ConflictException(IncidentErrorCodes.InvalidState, "The SLA escalation is no longer available for this operator.");
+            }
+            if (incident.Status == IncidentStatus.Escalated && role != nameof(UserRole.Administrator) && !claimsSlaEscalation)
             {
                 throw new ForbiddenException(IncidentErrorCodes.AccessDenied, "Escalated incidents can only be updated by an administrator.");
             }
-            if (!IsValidTransition(incident.Status, request.Status, role))
+            if (!claimsSlaEscalation && !IsValidTransition(incident.Status, request.Status, role))
             {
                 throw new ConflictException(IncidentErrorCodes.InvalidState, $"Cannot change incident from {incident.Status} to {request.Status}.");
             }
 
             DateTimeOffset now = timeProvider.GetUtcNow();
+            if (request.Status == IncidentStatus.Escalated)
+            {
+                now = IncidentSlaEscalations.After(now, incident.EscalatedAt);
+            }
             IncidentStatus previousStatus = incident.Status;
             incident.Status = request.Status;
             incident.UpdatedAt = now;
@@ -469,6 +492,10 @@ public sealed class IncidentService(
             incident.EscalatedAt = request.Status == IncidentStatus.Escalated ? now : incident.EscalatedAt;
             incident.ResolvedAt = request.Status == IncidentStatus.Resolved ? now : null;
             incident.ResolutionSummary = request.Status == IncidentStatus.Resolved ? resolution : incident.ResolutionSummary;
+            if (claimsSlaEscalation)
+            {
+                incident.AssignedOperatorUserId = userId;
+            }
             transitioned = true;
 
             dbContext.IncidentActions.Add(new IncidentAction
@@ -672,6 +699,10 @@ public sealed class IncidentService(
                 }
             }
 
+            if (incident.Status == IncidentStatus.Escalated)
+            {
+                now = IncidentSlaEscalations.After(now, incident.EscalatedAt);
+            }
             string operatorName = GetUserName(targetOperator);
             incident.AssignedOperatorUserId = targetOperator.Id;
             incident.UpdatedAt = now;
@@ -2252,9 +2283,14 @@ public sealed class IncidentService(
         Incident incident,
         CancellationToken cancellationToken)
     {
-        if (incident.Status is IncidentStatus.Resolved or IncidentStatus.Escalated)
+        if (incident.Status == IncidentStatus.Resolved)
         {
             return true;
+        }
+        if (incident.Status == IncidentStatus.Escalated)
+        {
+            return !await IncidentSlaEscalations.Active(dbContext)
+                .AnyAsync(action => action.IncidentId == incident.Id, cancellationToken);
         }
 
         if (incident.WorkflowStage == IncidentWorkflowStage.WaitingMaintenance)
@@ -2343,6 +2379,11 @@ public sealed class IncidentService(
             _ => throw new ForbiddenException(IncidentErrorCodes.AccessDenied, "Role cannot access operational incidents.")
         };
     }
+
+    private IQueryable<IncidentAction> ClaimableSlaEscalations(Guid userId, string role) =>
+        role == nameof(UserRole.LockerOperator)
+            ? IncidentSlaEscalations.OperatorClaimable(dbContext, userId)
+            : dbContext.IncidentActions.Where(_ => false);
 
     private IQueryable<Locker> ScopePermittedLockers(Guid userId, string role, DateTimeOffset now)
     {
@@ -2665,7 +2706,14 @@ public sealed class IncidentService(
             .OrderByDescending(m => m.Status is MaintenanceStatus.Open or MaintenanceStatus.InProgress ? 1 : 0)
             .ThenByDescending(m => m.UpdatedAt)
             .FirstOrDefault();
-        IReadOnlyList<string> allowedActions = ComputeAllowedActions(incident, viewerUserId, viewerRole, linkedMaintenance, lockerActiveDispatch);
+        Guid? slaEscalationId = incident.Status == IncidentStatus.Escalated
+            ? await ClaimableSlaEscalations(viewerUserId, viewerRole)
+                .Where(action => action.IncidentId == incident.Id)
+                .Select(action => (Guid?)action.Id)
+                .SingleOrDefaultAsync(cancellationToken)
+            : null;
+        IReadOnlyList<string> allowedActions = ComputeAllowedActions(incident, viewerUserId, viewerRole,
+            linkedMaintenance, lockerActiveDispatch, slaEscalationId.HasValue);
         string nextActionLabel = ComputeNextActionLabel(incident, viewerUserId, viewerRole, linkedMaintenance, allowedActions, lockerActiveDispatch);
 
         return new IncidentDetailResponse(
@@ -2700,7 +2748,7 @@ public sealed class IncidentService(
                     action.Id,
                     action.ActionByUserId ?? Guid.Empty,
                     action.ActionByUser is null ? SystemActorName : GetUserName(action.ActionByUser),
-                    action.ActionType,
+                    IncidentSlaEscalations.DisplayActionType(action.ActionType),
                     action.FromStatus,
                     action.ToStatus,
                     action.Notes,
@@ -2722,7 +2770,8 @@ public sealed class IncidentService(
             linkedMaintenance?.Id,
             linkedMaintenance?.Status.ToString(),
             nextActionLabel,
-            allowedActions);
+            allowedActions,
+            slaEscalationId);
     }
 
     private async Task<LockerDispatchQueueItemResponse> LoadDispatchQueueItemAsync(Guid dispatchId, CancellationToken cancellationToken)
@@ -2939,7 +2988,8 @@ public sealed class IncidentService(
         Guid viewerUserId,
         string viewerRole,
         MaintenanceRequest? linkedMaintenance,
-        LockerDispatch? activeLockerDispatch)
+        LockerDispatch? activeLockerDispatch,
+        bool canClaimSlaEscalation)
     {
         List<string> actions = [];
         if (incident.Status == IncidentStatus.Resolved)
@@ -2957,6 +3007,10 @@ public sealed class IncidentService(
                 actions.Add("reopen");
                 actions.Add("resolve");
                 actions.Add("assign_ticket");
+            }
+            else if (canClaimSlaEscalation)
+            {
+                actions.Add("acknowledge");
             }
             return actions;
         }
@@ -3055,6 +3109,10 @@ public sealed class IncidentService(
         }
         if (incident.Status == IncidentStatus.Escalated)
         {
+            if (allowedActions.Contains("acknowledge"))
+            {
+                return "Sự cố tự động chuyển cấp do quá hạn. Bạn có thể tiếp nhận xử lý.";
+            }
             return viewerRole == nameof(UserRole.Administrator)
                 ? "Sự cố đang chuyển cấp — Admin kiểm tra và xử lý hoặc trả về Đang xử lý."
                 : "Sự cố đã chuyển cấp lên Admin xử lý.";

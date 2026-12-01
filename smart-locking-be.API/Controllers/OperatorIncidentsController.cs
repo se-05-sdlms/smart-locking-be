@@ -19,11 +19,13 @@ public sealed class OperatorIncidentsController(IIncidentService incidentService
         [FromQuery] Guid? assignedOperatorUserId,
         [FromQuery] bool? requiresSiteVisit,
         [FromQuery] bool includeResolved = true,
+        [FromQuery] bool awaitingAcknowledgement = false,
         CancellationToken cancellationToken = default)
     {
         var (userId, role) = User.GetRequiredIdentity();
         return Ok(await incidentService.GetOperationalIncidentsAsync(
-            userId, role, status, lockerId, type, assignedOperatorUserId, requiresSiteVisit, includeResolved, cancellationToken));
+            userId, role, status, lockerId, type, assignedOperatorUserId, requiresSiteVisit,
+            includeResolved, cancellationToken, awaitingAcknowledgement));
     }
 
     [HttpGet("summary")]

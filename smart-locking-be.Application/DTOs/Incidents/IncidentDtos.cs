@@ -17,7 +17,8 @@ public sealed record CreateIncidentRequest(
 public sealed record UpdateIncidentStatusRequest(
     IncidentStatus Status,
     string? Notes = null,
-    string? ResolutionSummary = null);
+    string? ResolutionSummary = null,
+    Guid? ExpectedSlaEscalationId = null);
 
 public sealed record AddIncidentActionRequest(string Notes);
 
@@ -147,7 +148,8 @@ public sealed record IncidentDetailResponse(
     Guid? LinkedMaintenanceRequestId = null,
     string? LinkedMaintenanceStatus = null,
     string? NextActionLabel = null,
-    IReadOnlyList<string>? AllowedActions = null);
+    IReadOnlyList<string>? AllowedActions = null,
+    Guid? SlaEscalationId = null);
 
 public sealed record IncidentSummaryResponse(
     int Total,
@@ -158,7 +160,8 @@ public sealed record IncidentSummaryResponse(
     int OnSite,
     int Escalated,
     int Resolved,
-    int Overdue);
+    int Overdue,
+    int? AwaitingAcknowledgement = null);
 
 public sealed record CreateGuestIncidentRequest(
     string LockerCode,
