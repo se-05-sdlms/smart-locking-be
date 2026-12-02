@@ -227,6 +227,73 @@ public sealed class EmergencyUnlockPostgresTests : IAsyncLifetime
         Assert.Empty(await db.LockerAccessEvents.ToListAsync());
     }
 
+    [EmergencyPostgresFact]
+    public async Task LinkedIncidentEmergencyOpen_AndConcurrentDoorSignal_CompleteWithoutDeadlock()
+    {
+        Guid incidentId = Guid.NewGuid();
+        await using (var seed = Context())
+        {
+            seed.Incidents.Add(new Incident
+            {
+                Id = incidentId,
+                LockerId = lockerId,
+                LockerCompartmentId = compartmentId,
+                Title = "Kẹt ngăn",
+                Type = "Locker",
+                Status = IncidentStatus.Open,
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        var dispatcher = new BarrierDispatcher();
+        Task<EmergencyUnlockResponse> opening = Open(dispatcher, incidentId: incidentId);
+        await dispatcher.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var doorPid = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task doorSignal = SimulateDoorSignal();
+        try
+        {
+            int pid = await doorPid.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await using var observer = new NpgsqlConnection(connectionString);
+            await observer.OpenAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (!doorSignal.IsCompleted)
+            {
+                await using var command = new NpgsqlCommand(
+                    "SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = @pid", observer);
+                command.Parameters.AddWithValue("pid", pid);
+                if (await command.ExecuteScalarAsync(timeout.Token) is true) break;
+                await Task.Delay(20, timeout.Token);
+            }
+        }
+        finally { dispatcher.Release.TrySetResult(); }
+
+        Exception? doorError = await Record.ExceptionAsync(() => doorSignal.WaitAsync(TimeSpan.FromSeconds(15)));
+        Exception? emergencyError = await Record.ExceptionAsync(() => opening.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Null(doorError);
+        Assert.Null(emergencyError);
+        Assert.Equal(EmergencyUnlockResult.Succeeded, (await opening).Result);
+
+        await using var read = Context();
+        Assert.Equal(DoorStatus.Open, (await read.LockerCompartments.SingleAsync(c => c.Id == compartmentId)).DoorStatus);
+        Incident updated = await read.Incidents.SingleAsync(i => i.Id == incidentId);
+        Assert.Equal(IncidentStatus.Investigating, updated.Status);
+        Assert.True(await read.IncidentActions.AnyAsync(a => a.IncidentId == incidentId && a.ActionType == "EmergencyUnlockAttempted"));
+
+        async Task SimulateDoorSignal()
+        {
+            await using var db = Context();
+            await db.Database.OpenConnectionAsync();
+            await using var tx = await db.Database.BeginTransactionAsync();
+            await LockerAvailability.LockScopeAsync(db, lockerId, CancellationToken.None);
+            doorPid.TrySetResult(((NpgsqlConnection)db.Database.GetDbConnection()).ProcessID);
+            await db.LockerCompartments
+                .Where(c => c.Id == compartmentId)
+                .ExecuteUpdateAsync(s => s.SetProperty(c => c.DoorStatus, DoorStatus.Open));
+            await tx.CommitAsync();
+        }
+    }
+
     private ApplicationDbContext Context(SaveChangesInterceptor? interceptor = null)
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connectionString);
@@ -234,12 +301,12 @@ public sealed class EmergencyUnlockPostgresTests : IAsyncLifetime
         return new ApplicationDbContext(options.Options);
     }
 
-    private async Task<EmergencyUnlockResponse> Open(ILockerCommandDispatcher dispatcher, Guid? compartment = null, string role = nameof(UserRole.Administrator), SaveChangesInterceptor? interceptor = null)
+    private async Task<EmergencyUnlockResponse> Open(ILockerCommandDispatcher dispatcher, Guid? compartment = null, string role = nameof(UserRole.Administrator), SaveChangesInterceptor? interceptor = null, Guid? incidentId = null)
     {
         await using var db = Context(interceptor);
         var access = new LockerAccessService(db, dispatcher, TimeProvider.System);
         var service = new EmergencyUnlockService(db, access, TimeProvider.System);
-        return await service.CreateAsync(userId, role, new EmergencyUnlockRequest(lockerId, compartment ?? compartmentId, null, "Investigate emergency access"));
+        return await service.CreateAsync(userId, role, new EmergencyUnlockRequest(lockerId, compartment ?? compartmentId, incidentId, "Investigate emergency access"));
     }
 
     private sealed class FailSecondSave : SaveChangesInterceptor

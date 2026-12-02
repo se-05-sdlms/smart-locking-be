@@ -26,67 +26,93 @@ public sealed class EmergencyUnlockService(
             item => item.Id == request.CompartmentId && item.LockerId == request.LockerId,
             cancellationToken) ?? throw new NotFoundException(LockerErrorCodes.InvalidCompartment, "Locker compartment not found.");
 
-        await using var lockerTx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
-            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
-            : null;
-        await EmergencyUnlockLock.TryAcquireCommandSlotAsync(dbContext, compartment.Id, cancellationToken);
-        await EmergencyUnlockLock.AcquireAsync(dbContext, compartment.Id, cancellationToken);
-
-        await EnsureAccessAsync(userId, role, request.LockerId, cancellationToken);
-        Incident? linked = null;
-        if (request.IncidentId.HasValue)
-        {
-            linked = await dbContext.Incidents.SingleOrDefaultAsync(
-                incident => incident.Id == request.IncidentId.Value &&
-                            incident.LockerId == request.LockerId &&
-                            incident.LockerCompartmentId == request.CompartmentId,
-                cancellationToken)
-                ?? throw new BadRequestException(IncidentErrorCodes.InvalidLink, "Incident does not match the locker or compartment being opened.");
-            if (dbContext.Database.IsRelational())
-            {
-                await dbContext.Entry(linked).ReloadAsync(cancellationToken);
-            }
-            if (linked.Status == IncidentStatus.Resolved)
-            {
-                throw new ConflictException(IncidentErrorCodes.InvalidState, "Resolved incidents cannot trigger emergency unlock.");
-            }
-            if (linked.Status == IncidentStatus.Escalated && role != nameof(UserRole.Administrator))
-            {
-                throw new ForbiddenException(IncidentErrorCodes.AccessDenied, "Escalated incidents can only be handled by an administrator.");
-            }
-        }
-
         DateTimeOffset now = timeProvider.GetUtcNow();
-        EmergencyUnlock entity = new()
+        EmergencyUnlock entity;
+        Incident? linked = null;
+
+        await using (var unlockTx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+            : null)
         {
-            Id = Guid.NewGuid(),
-            OperatorUserId = userId,
-            LockerId = request.LockerId,
-            LockerCompartmentId = compartment.Id,
-            IncidentId = request.IncidentId,
-            Reason = request.Reason.Trim(),
-            Result = EmergencyUnlockResult.Pending,
-            RequestedAt = now
-        };
-        dbContext.EmergencyUnlocks.Add(entity);
-        OpenLockerResponse opened = await lockerAccessService.OpenAsync(new OpenLockerRequest(
-            request.LockerId, compartment.Id, userId, null, null, null,
-            LockerAccessType.OperatorEmergency, LockerAccessMethod.OperatorAuthorization,
-            null, "Operator Web"), cancellationToken);
-        entity.Result = opened.Result == LockerAccessResult.Succeeded
-            ? EmergencyUnlockResult.Succeeded
-            : EmergencyUnlockResult.Failed;
-        entity.CompletedAt = timeProvider.GetUtcNow();
+            await EmergencyUnlockLock.TryAcquireCommandSlotAsync(dbContext, compartment.Id, cancellationToken);
+            await EmergencyUnlockLock.AcquireAsync(dbContext, compartment.Id, cancellationToken);
+
+            await EnsureAccessAsync(userId, role, request.LockerId, cancellationToken);
+            if (request.IncidentId.HasValue)
+            {
+                linked = await dbContext.Incidents.SingleOrDefaultAsync(
+                    incident => incident.Id == request.IncidentId.Value &&
+                                incident.LockerId == request.LockerId &&
+                                incident.LockerCompartmentId == request.CompartmentId,
+                    cancellationToken)
+                    ?? throw new BadRequestException(IncidentErrorCodes.InvalidLink, "Incident does not match the locker or compartment being opened.");
+                if (dbContext.Database.IsRelational())
+                {
+                    await dbContext.Entry(linked).ReloadAsync(cancellationToken);
+                }
+                if (linked.Status == IncidentStatus.Resolved)
+                {
+                    throw new ConflictException(IncidentErrorCodes.InvalidState, "Resolved incidents cannot trigger emergency unlock.");
+                }
+                if (linked.Status == IncidentStatus.Escalated && role != nameof(UserRole.Administrator))
+                {
+                    throw new ForbiddenException(IncidentErrorCodes.AccessDenied, "Escalated incidents can only be handled by an administrator.");
+                }
+            }
+
+            entity = new EmergencyUnlock
+            {
+                Id = Guid.NewGuid(),
+                OperatorUserId = userId,
+                LockerId = request.LockerId,
+                LockerCompartmentId = compartment.Id,
+                IncidentId = request.IncidentId,
+                Reason = request.Reason.Trim(),
+                Result = EmergencyUnlockResult.Pending,
+                RequestedAt = now
+            };
+            dbContext.EmergencyUnlocks.Add(entity);
+            OpenLockerResponse opened = await lockerAccessService.OpenAsync(new OpenLockerRequest(
+                request.LockerId, compartment.Id, userId, null, null, null,
+                LockerAccessType.OperatorEmergency, LockerAccessMethod.OperatorAuthorization,
+                null, "Operator Web"), cancellationToken);
+            entity.Result = opened.Result == LockerAccessResult.Succeeded
+                ? EmergencyUnlockResult.Succeeded
+                : EmergencyUnlockResult.Failed;
+            entity.CompletedAt = timeProvider.GetUtcNow();
+
+            dbContext.AuditLogs.Add(new AuditLog
+            {
+                Id = Guid.NewGuid(),
+                ActorUserId = userId,
+                Action = "Locker.EmergencyUnlock",
+                EntityType = nameof(LockerCompartment),
+                EntityId = compartment.Id,
+                Result = entity.Result == EmergencyUnlockResult.Succeeded
+                    ? AuditLogResult.Succeeded
+                    : AuditLogResult.Failed,
+                Details = $"LockerId={request.LockerId}; Result={entity.Result}; Reason={entity.Reason}",
+                OccurredAt = now
+            });
+            await dbContext.SaveChangesAsync(cancellationToken);
+            if (unlockTx is not null) await unlockTx.CommitAsync(cancellationToken);
+        }
 
         if (linked is not null)
         {
-            await LockerAvailability.LockScopeAsync(dbContext, request.LockerId, cancellationToken);
-            if (dbContext.Database.IsRelational())
+            // Run post-unlock incident/dispatch updates in a separate Locker-scoped transaction so Tx1's
+            // compartment row lock never overlaps with LockScopeAsync (avoiding AB/BA deadlocks with door signals).
+            await LockerAvailability.ExecuteWithLockerLockOptionalAsync(dbContext, request.LockerId, async ct =>
             {
-                await dbContext.Entry(linked).ReloadAsync(cancellationToken);
-            }
-            if (linked.Status != IncidentStatus.Resolved && linked.Status != IncidentStatus.Escalated)
-            {
+                if (dbContext.Database.IsRelational())
+                {
+                    await dbContext.Entry(linked).ReloadAsync(ct);
+                }
+                if (linked.Status == IncidentStatus.Resolved || linked.Status == IncidentStatus.Escalated)
+                {
+                    return;
+                }
+
                 IncidentStatus prevStatus = linked.Status;
                 if (linked.Status == IncidentStatus.Open)
                 {
@@ -117,7 +143,7 @@ public sealed class EmergencyUnlockService(
                 else
                 {
                     linked.RequiresSiteVisit = true;
-                    Locker locker = await dbContext.Lockers.SingleAsync(l => l.Id == request.LockerId, cancellationToken);
+                    Locker locker = await dbContext.Lockers.SingleAsync(l => l.Id == request.LockerId, ct);
                     List<Guid> pushIds = [];
                     await IncidentService.AttachOrCreateDispatchCoreAsync(
                         dbContext,
@@ -126,7 +152,7 @@ public sealed class EmergencyUnlockService(
                         now,
                         pushIds,
                         notifyReporter: false,
-                        cancellationToken);
+                        ct);
 
                     dbContext.IncidentActions.Add(new IncidentAction
                     {
@@ -141,24 +167,11 @@ public sealed class EmergencyUnlockService(
                         IsPublic = true
                     });
                 }
-            }
+
+                await dbContext.SaveChangesAsync(ct);
+            }, cancellationToken);
         }
 
-        dbContext.AuditLogs.Add(new AuditLog
-        {
-            Id = Guid.NewGuid(),
-            ActorUserId = userId,
-            Action = "Locker.EmergencyUnlock",
-            EntityType = nameof(LockerCompartment),
-            EntityId = compartment.Id,
-            Result = entity.Result == EmergencyUnlockResult.Succeeded
-                ? AuditLogResult.Succeeded
-                : AuditLogResult.Failed,
-            Details = $"LockerId={request.LockerId}; Result={entity.Result}; Reason={entity.Reason}",
-            OccurredAt = now
-        });
-        await dbContext.SaveChangesAsync(cancellationToken);
-        if (lockerTx is not null) await lockerTx.CommitAsync(cancellationToken);
         return new EmergencyUnlockResponse(entity.Id, entity.Result, compartment.Code, entity.RequestedAt);
     }
 
