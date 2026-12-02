@@ -2029,7 +2029,11 @@ public sealed class IncidentDispatchWorkflowUnitTests
             new CreateIncidentRequest("Other", "Đã quá hạn", "Đang chờ hỗ trợ", LockerId: locker.Id, Category: "Other"));
         db.OperatorAssignments.Add(new OperatorAssignment
         {
-            Id = Guid.NewGuid(), LockerId = locker.Id, OperatorUserId = op2.Id, AssignedByUserId = admin.Id, AssignedAt = BaseNow
+            Id = Guid.NewGuid(),
+            LockerId = locker.Id,
+            OperatorUserId = op2.Id,
+            AssignedByUserId = admin.Id,
+            AssignedAt = BaseNow
         });
         await db.SaveChangesAsync();
         await service.UpdateStatusAsync(op1.Id, operatorRole, incident.Id, new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
@@ -2074,7 +2078,11 @@ public sealed class IncidentDispatchWorkflowUnitTests
         var (admin, op1, op2, locker, _, _, resident, _, _) = SeedScenario(db, BaseNow);
         db.OperatorAssignments.Add(new OperatorAssignment
         {
-            Id = Guid.NewGuid(), LockerId = locker.Id, OperatorUserId = op2.Id, AssignedByUserId = admin.Id, AssignedAt = BaseNow
+            Id = Guid.NewGuid(),
+            LockerId = locker.Id,
+            OperatorUserId = op2.Id,
+            AssignedByUserId = admin.Id,
+            AssignedAt = BaseNow
         });
         await db.SaveChangesAsync();
         var settings = Options.Create(new IncidentSlaOptions());

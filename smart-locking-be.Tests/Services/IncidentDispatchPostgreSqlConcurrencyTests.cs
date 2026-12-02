@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using smart_locking_be.Application.DTOs.Incidents;
 using smart_locking_be.Application.DTOs.Lockers;
 using smart_locking_be.Application.Exceptions;
@@ -14,29 +15,53 @@ using smart_locking_be.Infrastructure.Services;
 namespace smart_locking_be.Tests.Services;
 
 /// <summary>
-/// PostgreSQL relational concurrency & unique partial index regression tests.
-/// Prepared for user execution against a disposable PostgreSQL instance via BOXORA_TEST_PG_CONNECTION.
+/// PostgreSQL relational concurrency &amp; unique partial index regression tests.
+/// Prepared for execution against a disposable PostgreSQL instance via SMART_LOCKING_TEST_POSTGRES (or BOXORA_TEST_PG_CONNECTION).
 /// </summary>
-public sealed class IncidentDispatchPostgreSqlConcurrencyTests
+public sealed class IncidentDispatchPostgreSqlConcurrencyTests : IAsyncLifetime
 {
-    private static string? GetConnectionString() =>
-        Environment.GetEnvironmentVariable("BOXORA_TEST_PG_CONNECTION");
+    private readonly string databaseName = $"smart_locking_incident_pg_test_{Guid.NewGuid():N}";
+    private string connectionString = string.Empty;
+    private string adminConnectionString = string.Empty;
 
-    [Fact]
+    internal static string? GetConnectionString() =>
+        Environment.GetEnvironmentVariable("SMART_LOCKING_TEST_POSTGRES")
+        ?? Environment.GetEnvironmentVariable("BOXORA_TEST_PG_CONNECTION");
+
+    public async Task InitializeAsync()
+    {
+        string? configured = GetConnectionString();
+        if (string.IsNullOrWhiteSpace(configured)) return;
+        var builder = new NpgsqlConnectionStringBuilder(configured) { Database = "postgres" };
+        adminConnectionString = builder.ConnectionString;
+        await using var admin = new NpgsqlConnection(adminConnectionString);
+        await admin.OpenAsync();
+        await using var create = new NpgsqlCommand($"CREATE DATABASE \"{databaseName}\"", admin);
+        await create.ExecuteNonQueryAsync();
+        builder.Database = databaseName;
+        connectionString = builder.ConnectionString;
+        await using var setupDb = new ApplicationDbContext(
+            new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connectionString).Options);
+        await setupDb.Database.MigrateAsync();
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (string.IsNullOrEmpty(adminConnectionString)) return;
+        await using var admin = new NpgsqlConnection(adminConnectionString);
+        await admin.OpenAsync();
+        await using var drop = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{databaseName}\" WITH (FORCE)", admin);
+        await drop.ExecuteNonQueryAsync();
+    }
+
+    [IncidentPostgresFact]
     public async Task ConcurrentSiteVisitCreation_ProducesSingleActiveDispatchViaRowLockAndUniqueIndex()
     {
-        string? connStr = GetConnectionString();
-        if (string.IsNullOrWhiteSpace(connStr))
-        {
-            return;
-        }
-
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseNpgsql(connStr)
+            .UseNpgsql(connectionString)
             .Options;
 
         await using var setupDb = new ApplicationDbContext(options);
-        await setupDb.Database.MigrateAsync();
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var locker = new Locker
@@ -97,21 +122,14 @@ public sealed class IncidentDispatchPostgreSqlConcurrencyTests
         Assert.Equal(1, activeCount);
     }
 
-    [Fact]
+    [IncidentPostgresFact]
     public async Task LockerScopeLock_DoesNotDeadlockWithLockerAccessServiceParcelLockAndForeignKeyInsert()
     {
-        string? connStr = GetConnectionString();
-        if (string.IsNullOrWhiteSpace(connStr))
-        {
-            return;
-        }
-
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseNpgsql(connStr)
+            .UseNpgsql(connectionString)
             .Options;
 
         await using var setupDb = new ApplicationDbContext(options);
-        await setupDb.Database.MigrateAsync();
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var locker = new Locker
@@ -251,18 +269,11 @@ public sealed class IncidentDispatchPostgreSqlConcurrencyTests
         await txLocker.CommitAsync();
     }
 
-    [Fact]
+    [IncidentPostgresFact]
     public async Task PostgreSqlConcurrentAdminAndOperatorAcceptance_RecordsOneTransition()
     {
-        string? connection = GetConnectionString();
-        if (string.IsNullOrWhiteSpace(connection))
-        {
-            return;
-        }
-
-        var dbOptions = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options;
+        var dbOptions = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connectionString).Options;
         await using var setup = new ApplicationDbContext(dbOptions);
-        await setup.Database.MigrateAsync();
         var clock = new IncidentDispatchWorkflowUnitTests.MutableTimeProvider(DateTimeOffset.UtcNow);
         var (admin, op, _, locker, _, _, resident, _, _) = IncidentDispatchWorkflowUnitTests.SeedScenario(setup, clock.GetUtcNow());
         var settings = Options.Create(new IncidentSlaOptions());
@@ -307,5 +318,16 @@ public sealed class IncidentDispatchPostgreSqlConcurrencyTests
     {
         public Task DispatchUnlockAsync(LockerUnlockCommand command, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+    }
+
+    private sealed class IncidentPostgresFactAttribute : FactAttribute
+    {
+        public IncidentPostgresFactAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(GetConnectionString()))
+            {
+                Skip = "Set SMART_LOCKING_TEST_POSTGRES (or BOXORA_TEST_PG_CONNECTION) to an account allowed to create disposable PostgreSQL test databases.";
+            }
+        }
     }
 }

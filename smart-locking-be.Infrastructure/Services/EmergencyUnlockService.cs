@@ -29,9 +29,7 @@ public sealed class EmergencyUnlockService(
         await using var lockerTx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
             ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
             : null;
-        // Fail fast on overlapping commands for the same compartment before waiting on the parent Locker lock.
         await EmergencyUnlockLock.TryAcquireCommandSlotAsync(dbContext, compartment.Id, cancellationToken);
-        await LockerAvailability.LockScopeAsync(dbContext, request.LockerId, cancellationToken);
         await EmergencyUnlockLock.AcquireAsync(dbContext, compartment.Id, cancellationToken);
 
         await EnsureAccessAsync(userId, role, request.LockerId, cancellationToken);
@@ -82,6 +80,11 @@ public sealed class EmergencyUnlockService(
 
         if (linked is not null)
         {
+            await LockerAvailability.LockScopeAsync(dbContext, request.LockerId, cancellationToken);
+            if (dbContext.Database.IsRelational())
+            {
+                await dbContext.Entry(linked).ReloadAsync(cancellationToken);
+            }
             if (linked.Status != IncidentStatus.Resolved && linked.Status != IncidentStatus.Escalated)
             {
                 IncidentStatus prevStatus = linked.Status;
