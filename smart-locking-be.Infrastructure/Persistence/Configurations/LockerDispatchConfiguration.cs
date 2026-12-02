@@ -33,6 +33,8 @@ public sealed class LockerDispatchConfiguration() : BaseConfiguration<LockerDisp
             .HasDatabaseName("UX_LockerDispatch_LockerId_Active");
         builder.HasIndex(entity => new { entity.LockerId, entity.Status })
             .HasDatabaseName("IX_LockerDispatch_LockerId_Status");
+        builder.HasIndex(entity => entity.AssignedByUserId)
+            .HasDatabaseName("IX_LockerDispatch_AssignedByUserId");
         builder.HasIndex(entity => new { entity.OperatorUserId, entity.Status })
             .HasDatabaseName("IX_LockerDispatch_OperatorUserId_Status");
     }

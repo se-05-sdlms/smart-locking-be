@@ -12,8 +12,8 @@ using smart_locking_be.Infrastructure.Persistence;
 namespace smart_locking_be.Infrastructure.Persistence.Migrations
 {
     [DbContext(typeof(ApplicationDbContext))]
-    [Migration("20261128091853_AddIncidentWorkflowAndLockerDispatch")]
-    partial class AddIncidentWorkflowAndLockerDispatch
+    [Migration("20261202103123_AddIncidentDispatchAndForecastAlerts")]
+    partial class AddIncidentDispatchAndForecastAlerts
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -1076,6 +1076,9 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
 
                     b.Property<bool>("IsRead")
                         .HasColumnType("boolean");
+
+                    b.Property<Guid?>("LockerId")
+                        .HasColumnType("uuid");
 
                     b.Property<string>("Message")
                         .IsRequired()

@@ -6,7 +6,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 namespace smart_locking_be.Infrastructure.Persistence.Migrations
 {
     /// <inheritdoc />
-    public partial class AddIncidentWorkflowAndLockerDispatch : Migration
+    public partial class AddIncidentDispatchAndForecastAlerts : Migration
     {
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
@@ -205,11 +205,21 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                     ELSE FALSE
                 END;
                 """);
+
+            migrationBuilder.AddColumn<Guid>(
+                name: "LockerId",
+                table: "Notification",
+                type: "uuid",
+                nullable: true);
         }
 
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.DropColumn(
+                name: "LockerId",
+                table: "Notification");
+
             migrationBuilder.DropForeignKey(
                 name: "FK_Incident_LockerDispatch_LockerDispatchId",
                 table: "Incident");

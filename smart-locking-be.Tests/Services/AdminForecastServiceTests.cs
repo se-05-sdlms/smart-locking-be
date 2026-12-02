@@ -576,13 +576,21 @@ public sealed class AdminForecastServiceTests
             var resident = SeedResident(setup, "Cư dân thử nghiệm");
             var admin = new User
             {
-                Id = Guid.NewGuid(), Email = "forecast-admin@example.test", Role = UserRole.Administrator,
-                Status = UserStatus.Active, CreatedAt = now, UpdatedAt = now,
+                Id = Guid.NewGuid(),
+                Email = "forecast-admin@example.test",
+                Role = UserRole.Administrator,
+                Status = UserStatus.Active,
+                CreatedAt = now,
+                UpdatedAt = now,
             };
             var op = new User
             {
-                Id = Guid.NewGuid(), Email = "forecast-op@example.test", Role = UserRole.LockerOperator,
-                Status = UserStatus.Active, CreatedAt = now, UpdatedAt = now,
+                Id = Guid.NewGuid(),
+                Email = "forecast-op@example.test",
+                Role = UserRole.LockerOperator,
+                Status = UserStatus.Active,
+                CreatedAt = now,
+                UpdatedAt = now,
             };
             setup.Users.AddRange(admin, op);
             policy.CreatedByUserId = admin.Id;
