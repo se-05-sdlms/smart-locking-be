@@ -119,14 +119,14 @@ public interface IIncidentService
         Guid userId,
         string role,
         Guid dispatchId,
-        UpdateLockerDispatchEtaRequest request,
+        DepartLockerDispatchRequest request,
         CancellationToken cancellationToken = default);
 
     Task<LockerDispatchQueueItemResponse> ArriveDispatchAsync(
         Guid userId,
         string role,
         Guid dispatchId,
-        ArriveLockerDispatchRequest request,
+        RequestSiteVisitRequest request,
         CancellationToken cancellationToken = default);
 
     Task<LockerDispatchQueueItemResponse> CompleteDispatchAsync(

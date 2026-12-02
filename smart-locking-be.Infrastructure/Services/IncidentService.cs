@@ -39,7 +39,7 @@ public sealed class IncidentService(
         CancellationToken cancellationToken = default)
     {
         string type = RequireValue(request.Type, nameof(request.Type), 100);
-        if (!SupportedTypes.Contains(type))
+        if (!SupportedTypes.TryGetValue(type, out string? canonicalType))
         {
             throw BadRequestException.For("incidentType", "Incident type is invalid.");
         }
@@ -145,15 +145,7 @@ public sealed class IncidentService(
         }
 
         DateTimeOffset now = timeProvider.GetUtcNow();
-        Guid? assignedOperatorUserId = await dbContext.EffectiveOperatorAssignments(now)
-            .Where(assignment =>
-                assignment.LockerId == lockerId &&
-                assignment.RevokedAt == null)
-            .OrderBy(assignment => assignment.OperatorUserId)
-            .Select(assignment => (Guid?)assignment.OperatorUserId)
-            .FirstOrDefaultAsync(cancellationToken);
-
-        string canonicalType = SupportedTypes.Single(candidate => candidate.Equals(type, StringComparison.OrdinalIgnoreCase));
+        Guid? assignedOperatorUserId = await ResolveDefaultOperatorAsync(locker.Id, now, cancellationToken);
         var definition = IncidentPlaybookCatalog.Resolve(canonicalType, request.Category, locker.ConnectionStatus);
         Guid incidentId = Guid.NewGuid();
 
@@ -197,39 +189,14 @@ public sealed class IncidentService(
         });
         dbContext.Incidents.Add(incident);
 
-        List<Guid> pushIds = [];
-        IReadOnlyCollection<Guid> recipients = incident.AssignedOperatorUserId.HasValue
-            ? [incident.AssignedOperatorUserId.Value]
-            : await dbContext.Users
-                .Where(user => user.Role == UserRole.Administrator && user.Status == UserStatus.Active)
-                .Select(user => user.Id)
-                .ToListAsync(cancellationToken);
-        foreach (Guid recipient in recipients)
-        {
-            dbContext.Notifications.Add(CreateNotification(
-                recipient,
-                incident,
-                incident.AssignedOperatorUserId.HasValue ? "IncidentAssigned" : "IncidentUnassigned",
-                "Sự cố mới cần xử lý",
-                $"[{locker.Code}] {incident.Title}",
-                now));
-        }
-
-        if (incident.RequiresSiteVisit)
-        {
-            await ExecuteWithLockerDispatchLockAsync(locker.Id, async ct =>
-            {
-                await AttachOrCreateDispatchCoreAsync(dbContext, incident, locker, now, pushIds, notifyReporter: true, ct);
-                await dbContext.SaveChangesAsync(ct);
-            }, cancellationToken);
-        }
-        else
-        {
-            await dbContext.SaveChangesAsync(cancellationToken);
-        }
-
-        await SendPushBatchAsync(pushIds, cancellationToken);
-        await PublishAsync(incident, cancellationToken);
+        await PersistCreatedIncidentAsync(
+            incident,
+            locker,
+            incident.AssignedOperatorUserId.HasValue ? "IncidentAssigned" : "IncidentUnassigned",
+            "Sự cố mới cần xử lý",
+            now,
+            notifyReporter: true,
+            cancellationToken);
         return await LoadResidentDetailAsync(incident.Id, cancellationToken);
     }
 
@@ -237,7 +204,7 @@ public sealed class IncidentService(
         Guid residentUserId,
         CancellationToken cancellationToken = default)
     {
-        List<Incident> incidents = await BaseIncidentQuery()
+        List<Incident> incidents = await IncludeIncidentListRelations(dbContext.Incidents.AsNoTracking())
             .Include(item => item.Actions)
             .Where(incident => incident.ReporterUserId == residentUserId)
             .OrderByDescending(incident => incident.UpdatedAt)
@@ -318,7 +285,6 @@ public sealed class IncidentService(
                 incident.Status,
                 incident.WorkflowStage,
                 incident.AcknowledgedAt,
-                incident.AssignedOperatorUserId,
                 incident.CreatedAt,
                 CanClaimSlaEscalation = claimable.Any(action => action.IncidentId == incident.Id)
             })
@@ -345,7 +311,7 @@ public sealed class IncidentService(
                 }
 
                 var (_, isOverdue) = ComputeSlaDue(
-                    row.Type, row.Status, row.CreatedAt, row.AcknowledgedAt, row.AssignedOperatorUserId, slaContext, now);
+                    row.Type, row.Status, row.CreatedAt, row.AcknowledgedAt, slaContext, now);
                 if (isOverdue) overdue++;
             }
         }
@@ -572,7 +538,8 @@ public sealed class IncidentService(
                     IncidentStatus.Escalated => $"Sự cố '{incident.Title}' đã được chuyển cấp lên Quản trị viên để hỗ trợ thêm.",
                     _ => $"Sự cố '{incident.Title}' đã được cập nhật."
                 };
-                AddResidentInAppAndPush(
+                AddResidentInAppAndPushStatic(
+                    dbContext,
                     incident.ReporterUserId.Value,
                     incident,
                     "IncidentStatusChanged",
@@ -883,17 +850,9 @@ public sealed class IncidentService(
             }
 
             Locker locker = await dbContext.Lockers.SingleAsync(item => item.Id == lockerId.Value, ct);
-            LockerDispatch? existing = await dbContext.LockerDispatches
+            LockerDispatch? existing = await ActiveDispatchesForLocker(dbContext, locker.Id)
                 .Include(d => d.Locker)
-                .Include(d => d.OperatorUser)
-                    .ThenInclude(u => u!.ResidentProfile)
                 .Include(d => d.Incidents)
-                .Where(d => d.LockerId == locker.Id &&
-                            (d.Status == LockerDispatchStatus.Queued ||
-                             d.Status == LockerDispatchStatus.EnRoute ||
-                             d.Status == LockerDispatchStatus.OnSite))
-                .OrderByDescending(d => d.Status)
-                .ThenBy(d => d.CreatedAt)
                 .FirstOrDefaultAsync(ct);
 
             if (existing is not null && dbContext.Database.IsRelational())
@@ -901,51 +860,17 @@ public sealed class IncidentService(
                 await dbContext.Entry(existing).ReloadAsync(ct);
             }
 
-            if (existing is not null && idempotencyKey is not null)
+            if (existing is not null &&
+                await HasDispatchIdempotencyKeyAsync(existing.Id, "LockerDispatch.Departure", idempotencyKey, ct) &&
+                incident.LockerDispatchId == existing.Id)
             {
-                string keyMarker = $"IdempotencyKey={idempotencyKey}";
-                bool alreadyProcessed = await dbContext.AuditLogs.AnyAsync(
-                    a => a.EntityType == nameof(LockerDispatch) &&
-                         a.EntityId == existing.Id &&
-                         a.Action == "LockerDispatch.Departure" &&
-                         a.Details == keyMarker,
-                    ct);
-                if (alreadyProcessed && incident.LockerDispatchId == existing.Id)
-                {
-                    dispatch = existing;
-                    return;
-                }
-            }
-
-            if (existing is null)
-            {
-                DateTimeOffset now = timeProvider.GetUtcNow();
-                existing = new LockerDispatch
-                {
-                    Id = Guid.NewGuid(),
-                    LockerId = locker.Id,
-                    Locker = locker,
-                    OperatorUserId = userId,
-                    AssignedAt = now,
-                    Status = LockerDispatchStatus.Queued,
-                    Version = 1,
-                    CreatedAt = now,
-                    UpdatedAt = now
-                };
-                dbContext.LockerDispatches.Add(existing);
-                incident.RequiresSiteVisit = true;
-                incident.LockerDispatchId = existing.Id;
-                incident.LockerDispatch = existing;
                 dispatch = existing;
-                affected = await DepartQueuedDispatchCoreAsync(existing, userId, minutes, notes, idempotencyKey, now, pushIds, ct, incident);
-                changed = true;
-                await dbContext.SaveChangesAsync(ct);
                 return;
             }
 
-            if (existing.Status == LockerDispatchStatus.Queued)
+            if (existing is null || existing.Status == LockerDispatchStatus.Queued)
             {
-                if (existing.OperatorUserId.HasValue && existing.OperatorUserId.Value != userId)
+                if (existing?.OperatorUserId is Guid assigned && assigned != userId)
                 {
                     string assignee = existing.OperatorUser is null ? "nhân viên vận hành khác" : GetUserName(existing.OperatorUser);
                     throw new ConflictException(
@@ -954,6 +879,23 @@ public sealed class IncidentService(
                 }
 
                 DateTimeOffset now = timeProvider.GetUtcNow();
+                if (existing is null)
+                {
+                    existing = new LockerDispatch
+                    {
+                        Id = Guid.NewGuid(),
+                        LockerId = locker.Id,
+                        Locker = locker,
+                        OperatorUserId = userId,
+                        AssignedAt = now,
+                        Status = LockerDispatchStatus.Queued,
+                        Version = 1,
+                        CreatedAt = now,
+                        UpdatedAt = now
+                    };
+                    dbContext.LockerDispatches.Add(existing);
+                }
+
                 incident.RequiresSiteVisit = true;
                 incident.LockerDispatchId = existing.Id;
                 incident.LockerDispatch = existing;
@@ -972,20 +914,7 @@ public sealed class IncidentService(
                 incident.RequiresSiteVisit = true;
                 incident.UpdatedAt = now;
                 await AttachOrCreateDispatchCoreAsync(dbContext, incident, locker, now, pushIds, notifyReporter: true, ct);
-                if (idempotencyKey is not null)
-                {
-                    dbContext.AuditLogs.Add(new AuditLog
-                    {
-                        Id = Guid.NewGuid(),
-                        ActorUserId = userId,
-                        Action = "LockerDispatch.Departure",
-                        EntityType = nameof(LockerDispatch),
-                        EntityId = existing.Id,
-                        Result = AuditLogResult.Succeeded,
-                        Details = $"IdempotencyKey={idempotencyKey}",
-                        OccurredAt = now
-                    });
-                }
+                AddDispatchIdempotencyKey(userId, existing.Id, "LockerDispatch.Departure", idempotencyKey, now);
                 affected = [incident];
                 changed = true;
                 await dbContext.SaveChangesAsync(ct);
@@ -1019,7 +948,7 @@ public sealed class IncidentService(
         CancellationToken cancellationToken = default)
     {
         string type = RequireValue(request.Type, nameof(request.Type), 100);
-        if (!SupportedTypes.Contains(type))
+        if (!SupportedTypes.TryGetValue(type, out string? canonicalType))
             throw BadRequestException.For("incidentType", "Incident type is invalid.");
         if (request.DeliveryRequestId.HasValue && request.ReturnRequestId.HasValue)
             throw new BadRequestException(IncidentErrorCodes.InvalidLink, "Only one delivery request or return request may be linked.");
@@ -1090,13 +1019,7 @@ public sealed class IncidentService(
             throw new NotFoundException(LockerErrorCodes.InvalidCompartment, "Locker compartment not found.");
 
         DateTimeOffset now = timeProvider.GetUtcNow();
-        Guid? assignedOperatorUserId = await dbContext.EffectiveOperatorAssignments(now)
-            .Where(item => item.LockerId == locker.Id && item.RevokedAt == null)
-            .OrderBy(item => item.OperatorUserId)
-            .Select(item => (Guid?)item.OperatorUserId)
-            .FirstOrDefaultAsync(cancellationToken);
-
-        string canonicalType = SupportedTypes.Single(candidate => candidate.Equals(type, StringComparison.OrdinalIgnoreCase));
+        Guid? assignedOperatorUserId = await ResolveDefaultOperatorAsync(locker.Id, now, cancellationToken);
         var definition = IncidentPlaybookCatalog.Resolve(canonicalType, request.Category, locker.ConnectionStatus);
         Guid incidentId = Guid.NewGuid();
         string referenceCode = MakeReferenceCode(incidentId);
@@ -1141,15 +1064,6 @@ public sealed class IncidentService(
             IsPublic = true
         });
         dbContext.Incidents.Add(incident);
-
-        List<Guid> pushIds = [];
-        IReadOnlyCollection<Guid> recipients = incident.AssignedOperatorUserId.HasValue
-            ? [incident.AssignedOperatorUserId.Value]
-            : await dbContext.Users.Where(user => user.Role == UserRole.Administrator && user.Status == UserStatus.Active)
-                .Select(user => user.Id).ToListAsync(cancellationToken);
-        foreach (Guid recipient in recipients)
-            dbContext.Notifications.Add(CreateNotification(recipient, incident, "GuestIncidentCreated", "Sự cố từ khách cần chú ý", $"[{locker.Code}] {incident.Title}", now));
-
         dbContext.AuditLogs.Add(new AuditLog
         {
             Id = Guid.NewGuid(),
@@ -1161,21 +1075,14 @@ public sealed class IncidentService(
             OccurredAt = now
         });
 
-        if (incident.RequiresSiteVisit)
-        {
-            await ExecuteWithLockerDispatchLockAsync(locker.Id, async ct =>
-            {
-                await AttachOrCreateDispatchCoreAsync(dbContext, incident, locker, now, pushIds, notifyReporter: false, ct);
-                await dbContext.SaveChangesAsync(ct);
-            }, cancellationToken);
-        }
-        else
-        {
-            await dbContext.SaveChangesAsync(cancellationToken);
-        }
-
-        await SendPushBatchAsync(pushIds, cancellationToken);
-        await PublishAsync(incident, cancellationToken);
+        await PersistCreatedIncidentAsync(
+            incident,
+            locker,
+            "GuestIncidentCreated",
+            "Sự cố từ khách cần chú ý",
+            now,
+            notifyReporter: false,
+            cancellationToken);
         return new GuestIncidentResponse(incident.Id, referenceCode, incident.Status, now, lookupToken);
     }
 
@@ -1205,7 +1112,6 @@ public sealed class IncidentService(
         }
 
         List<Incident> candidates = await query.ToListAsync(cancellationToken);
-        Incident? incident = null;
         string? lookupHash = string.IsNullOrWhiteSpace(lookupToken)
             ? null
             : tokenHashService.HashToken(lookupToken.Trim());
@@ -1213,27 +1119,10 @@ public sealed class IncidentService(
             ? null
             : tokenHashService.HashToken(guestSessionToken.Trim());
 
-        foreach (Incident candidate in candidates)
-        {
-            if (!string.IsNullOrEmpty(candidate.GuestLookupTokenHash))
-            {
-                if (lookupHash is not null && string.Equals(candidate.GuestLookupTokenHash, lookupHash, StringComparison.Ordinal))
-                {
-                    incident = candidate;
-                    break;
-                }
-                if (lookupHash is null && sessionHash is not null && MatchesGuestSession(candidate, sessionHash))
-                {
-                    incident = candidate;
-                    break;
-                }
-            }
-            else if (lookupHash is null && sessionHash is not null && MatchesGuestSession(candidate, sessionHash))
-            {
-                incident = candidate;
-                break;
-            }
-        }
+        Incident? incident = candidates.FirstOrDefault(c =>
+            (!string.IsNullOrEmpty(c.GuestLookupTokenHash) && lookupHash is not null &&
+             string.Equals(c.GuestLookupTokenHash, lookupHash, StringComparison.Ordinal)) ||
+            (lookupHash is null && sessionHash is not null && MatchesGuestSession(c, sessionHash)));
 
         if (incident is null)
         {
@@ -1307,7 +1196,7 @@ public sealed class IncidentService(
         List<LockerDispatchQueueItemResponse> mapped = dispatches
             .Select(d => MapDispatchQueueItem(d, slaContext, now))
             .OrderBy(item => DispatchStatusRank(item.Status))
-            .ThenBy(item => PriorityRank(item.HighestPriority))
+            .ThenBy(item => Enum.TryParse(item.HighestPriority, out IncidentPriority p) ? p : IncidentPriority.Low)
             .ThenBy(item => item.EarliestDueAt ?? DateTimeOffset.MaxValue)
             .ThenByDescending(item => item.OpenIncidentCount)
             .ThenBy(item => item.CreatedAt)
@@ -1348,12 +1237,7 @@ public sealed class IncidentService(
         AssignLockerDispatchRequest request,
         CancellationToken cancellationToken = default)
     {
-        Guid lockerId = await dbContext.LockerDispatches.AsNoTracking()
-            .Where(d => d.Id == dispatchId)
-            .Select(d => (Guid?)d.LockerId)
-            .SingleOrDefaultAsync(cancellationToken)
-            ?? throw new NotFoundException(IncidentErrorCodes.NotFound, "Locker dispatch not found.");
-
+        Guid lockerId = await FindDispatchLockerIdNoTrackingAsync(adminUserId, nameof(UserRole.Administrator), dispatchId, cancellationToken);
         string? notes = NormalizeOptional(request.Notes, nameof(request.Notes), 1000);
         LockerDispatch? dispatch = null;
         List<Incident> notifyIncidents = [];
@@ -1361,15 +1245,7 @@ public sealed class IncidentService(
         await ExecuteWithLockerLockOptionalAsync(lockerId, async ct =>
         {
             DateTimeOffset now = timeProvider.GetUtcNow();
-            dispatch = await dbContext.LockerDispatches
-                .Include(d => d.Locker)
-                .Include(d => d.Incidents)
-                .SingleOrDefaultAsync(d => d.Id == dispatchId, ct)
-                ?? throw new NotFoundException(IncidentErrorCodes.NotFound, "Locker dispatch not found.");
-            if (dbContext.Database.IsRelational())
-            {
-                await dbContext.Entry(dispatch).ReloadAsync(ct);
-            }
+            dispatch = await FindOperationalDispatchAsync(adminUserId, nameof(UserRole.Administrator), dispatchId, ct);
 
             if (dispatch.Status != LockerDispatchStatus.Queued)
             {
@@ -1475,21 +1351,13 @@ public sealed class IncidentService(
         CancellationToken cancellationToken = default)
     {
         string reason = RequireValue(request.Reason, nameof(request.Reason), 1000);
-        Guid lockerId = await dbContext.LockerDispatches.AsNoTracking()
-            .Where(d => d.Id == dispatchId)
-            .Select(d => (Guid?)d.LockerId)
-            .SingleOrDefaultAsync(cancellationToken)
-            ?? throw new NotFoundException(IncidentErrorCodes.NotFound, "Locker dispatch not found.");
+        Guid lockerId = await FindDispatchLockerIdNoTrackingAsync(adminUserId, nameof(UserRole.Administrator), dispatchId, cancellationToken);
 
         DateTimeOffset now = timeProvider.GetUtcNow();
         LockerDispatch? dispatch = null;
         await ExecuteWithLockerLockOptionalAsync(lockerId, async ct =>
         {
-            dispatch = await dbContext.LockerDispatches
-                .Include(d => d.Locker)
-                .Include(d => d.Incidents)
-                .SingleOrDefaultAsync(d => d.Id == dispatchId, ct)
-                ?? throw new NotFoundException(IncidentErrorCodes.NotFound, "Locker dispatch not found.");
+            dispatch = await FindOperationalDispatchAsync(adminUserId, nameof(UserRole.Administrator), dispatchId, ct);
 
             if (dispatch.Status == LockerDispatchStatus.Cancelled)
             {
@@ -1566,19 +1434,9 @@ public sealed class IncidentService(
         await ExecuteWithLockerLockOptionalAsync(lockerId, async ct =>
         {
             dispatch = await FindOperationalDispatchAsync(userId, role, dispatchId, ct);
-            if (idempotencyKey is not null)
+            if (await HasDispatchIdempotencyKeyAsync(dispatch.Id, "LockerDispatch.Departure", idempotencyKey, ct))
             {
-                string keyMarker = $"IdempotencyKey={idempotencyKey}";
-                bool alreadyProcessed = await dbContext.AuditLogs.AnyAsync(
-                    a => a.EntityType == nameof(LockerDispatch) &&
-                         a.EntityId == dispatch.Id &&
-                         a.Action == "LockerDispatch.Departure" &&
-                         a.Details == keyMarker,
-                    ct);
-                if (alreadyProcessed)
-                {
-                    return;
-                }
+                return;
             }
 
             if (dispatch.Status == LockerDispatchStatus.EnRoute)
@@ -1631,39 +1489,16 @@ public sealed class IncidentService(
                            item.WorkflowStage != IncidentWorkflowStage.WaitingMaintenance)
             .ToListAsync(ct);
 
-        Dictionary<Guid, Incident> byId = fromDb.ToDictionary(i => i.Id);
-        foreach (Incident tracked in dispatch.Incidents)
-        {
-            if (tracked.RequiresSiteVisit &&
-                tracked.Status == IncidentStatus.Investigating &&
-                tracked.WorkflowStage != IncidentWorkflowStage.WaitingMaintenance)
-            {
-                byId.TryAdd(tracked.Id, tracked);
-            }
-        }
-        if (primaryIncident is not null &&
-            primaryIncident.RequiresSiteVisit &&
-            primaryIncident.Status == IncidentStatus.Investigating &&
-            primaryIncident.WorkflowStage != IncidentWorkflowStage.WaitingMaintenance)
-        {
-            byId.TryAdd(primaryIncident.Id, primaryIncident);
-        }
+        Dictionary<Guid, Incident> byId = fromDb
+            .Concat(dispatch.Incidents)
+            .Concat(primaryIncident is not null ? [primaryIncident] : [])
+            .Where(i => i.RequiresSiteVisit &&
+                        i.Status == IncidentStatus.Investigating &&
+                        i.WorkflowStage != IncidentWorkflowStage.WaitingMaintenance)
+            .GroupBy(i => i.Id)
+            .ToDictionary(g => g.Key, g => g.First());
 
-        if (byId.Count > 0)
-        {
-            List<Guid> candidateIds = byId.Keys.ToList();
-            List<Guid> waitingMaintIds = await dbContext.MaintenanceRequests
-                .Where(m => m.IncidentId.HasValue &&
-                            candidateIds.Contains(m.IncidentId.Value) &&
-                            (m.Status == MaintenanceStatus.Open || m.Status == MaintenanceStatus.InProgress))
-                .Select(m => m.IncidentId!.Value)
-                .Distinct()
-                .ToListAsync(ct);
-            foreach (Guid waitingId in waitingMaintIds)
-            {
-                byId.Remove(waitingId);
-            }
-        }
+        await ExcludeWaitingMaintenanceAsync(byId, ct);
 
         List<Incident> affected = byId.Values.ToList();
         if (affected.Count == 0)
@@ -1712,7 +1547,8 @@ public sealed class IncidentService(
 
             if (incident.ReporterUserId.HasValue)
             {
-                AddResidentInAppAndPush(
+                AddResidentInAppAndPushStatic(
+                    dbContext,
                     incident.ReporterUserId.Value,
                     incident,
                     "IncidentOperatorEnRoute",
@@ -1723,20 +1559,7 @@ public sealed class IncidentService(
             }
         }
 
-        if (idempotencyKey is not null)
-        {
-            dbContext.AuditLogs.Add(new AuditLog
-            {
-                Id = Guid.NewGuid(),
-                ActorUserId = userId,
-                Action = "LockerDispatch.Departure",
-                EntityType = nameof(LockerDispatch),
-                EntityId = dispatch.Id,
-                Result = AuditLogResult.Succeeded,
-                Details = $"IdempotencyKey={idempotencyKey}",
-                OccurredAt = now
-            });
-        }
+        AddDispatchIdempotencyKey(userId, dispatch.Id, "LockerDispatch.Departure", idempotencyKey, now);
 
         return affected;
     }
@@ -1745,7 +1568,7 @@ public sealed class IncidentService(
         Guid userId,
         string role,
         Guid dispatchId,
-        UpdateLockerDispatchEtaRequest request,
+        DepartLockerDispatchRequest request,
         CancellationToken cancellationToken = default)
     {
         if (role != nameof(UserRole.LockerOperator))
@@ -1780,31 +1603,21 @@ public sealed class IncidentService(
                 throw new ConflictException(IncidentErrorCodes.InvalidState, $"Cannot update ETA for dispatch in {dispatch.Status} status. Dispatch must be EnRoute.");
             }
 
-            string? keyMarker = idempotencyKey is null ? null : $"IdempotencyKey={idempotencyKey}";
-            if (keyMarker is not null)
+            if (await HasDispatchIdempotencyKeyAsync(dispatch.Id, "LockerDispatch.EtaUpdate", idempotencyKey, ct))
             {
-                bool alreadyProcessed = await dbContext.AuditLogs.AnyAsync(
-                    a => a.EntityType == nameof(LockerDispatch) &&
-                         a.EntityId == dispatch.Id &&
-                         a.Action == "LockerDispatch.EtaUpdate" &&
-                         a.Details == keyMarker,
-                    ct);
-                if (alreadyProcessed)
-                {
-                    return;
-                }
+                return;
             }
 
             DateTimeOffset now = timeProvider.GetUtcNow();
             DateTimeOffset? nextArrival = minutes.HasValue ? now.AddMinutes(minutes.Value) : null;
-            bool etaChanged = keyMarker is not null
+            bool etaChanged = idempotencyKey is not null
                 ? minutes.HasValue || dispatch.EstimatedMinutes.HasValue || dispatch.EstimatedArrivalAt.HasValue
                 : minutes.HasValue
                     ? dispatch.EstimatedMinutes != minutes.Value || dispatch.EstimatedArrivalAt != nextArrival
                     : dispatch.EstimatedMinutes.HasValue || dispatch.EstimatedArrivalAt.HasValue;
             bool notesChanged = notes is not null && !string.Equals(notes, dispatch.Notes, StringComparison.Ordinal);
 
-            if (!etaChanged && !notesChanged && keyMarker is null)
+            if (!etaChanged && !notesChanged && idempotencyKey is null)
             {
                 return;
             }
@@ -1841,7 +1654,8 @@ public sealed class IncidentService(
 
                     if (incident.ReporterUserId.HasValue)
                     {
-                        AddResidentInAppAndPush(
+                        AddResidentInAppAndPushStatic(
+                            dbContext,
                             incident.ReporterUserId.Value,
                             incident,
                             "IncidentDispatchEtaUpdated",
@@ -1853,20 +1667,7 @@ public sealed class IncidentService(
                 }
             }
 
-            if (keyMarker is not null)
-            {
-                dbContext.AuditLogs.Add(new AuditLog
-                {
-                    Id = Guid.NewGuid(),
-                    ActorUserId = userId,
-                    Action = "LockerDispatch.EtaUpdate",
-                    EntityType = nameof(LockerDispatch),
-                    EntityId = dispatch.Id,
-                    Result = AuditLogResult.Succeeded,
-                    Details = keyMarker,
-                    OccurredAt = now
-                });
-            }
+            AddDispatchIdempotencyKey(userId, dispatch.Id, "LockerDispatch.EtaUpdate", idempotencyKey, now);
 
             if (etaChanged || notesChanged)
             {
@@ -1890,7 +1691,7 @@ public sealed class IncidentService(
         Guid userId,
         string role,
         Guid dispatchId,
-        ArriveLockerDispatchRequest request,
+        RequestSiteVisitRequest request,
         CancellationToken cancellationToken = default)
     {
         if (role != nameof(UserRole.LockerOperator))
@@ -1951,7 +1752,8 @@ public sealed class IncidentService(
 
                 if (incident.ReporterUserId.HasValue)
                 {
-                    AddResidentInAppAndPush(
+                    AddResidentInAppAndPushStatic(
+                        dbContext,
                         incident.ReporterUserId.Value,
                         incident,
                         "IncidentOperatorOnSite",
@@ -2039,29 +1841,126 @@ public sealed class IncidentService(
         return await LoadDispatchQueueItemAsync(dispatchId, cancellationToken);
     }
 
-    private async Task ExecuteWithLockerLockOptionalAsync(
+    private Task ExecuteWithLockerLockOptionalAsync(
         Guid? lockerId,
         Func<CancellationToken, Task> action,
+        CancellationToken cancellationToken) =>
+        LockerAvailability.ExecuteWithLockerLockOptionalAsync(dbContext, lockerId, action, cancellationToken);
+
+    internal static IQueryable<LockerDispatch> ActiveDispatchesForLocker(ApplicationDbContext db, Guid lockerId) =>
+        db.LockerDispatches
+            .Include(d => d.OperatorUser)
+                .ThenInclude(u => u!.ResidentProfile)
+            .Where(d => d.LockerId == lockerId &&
+                        (d.Status == LockerDispatchStatus.Queued ||
+                         d.Status == LockerDispatchStatus.EnRoute ||
+                         d.Status == LockerDispatchStatus.OnSite))
+            .OrderByDescending(d => d.Status)
+            .ThenBy(d => d.CreatedAt);
+
+    private Task<bool> HasDispatchIdempotencyKeyAsync(
+        Guid dispatchId,
+        string action,
+        string? idempotencyKey,
         CancellationToken cancellationToken)
     {
-        if (dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null)
+        if (idempotencyKey is null) return Task.FromResult(false);
+        string keyMarker = $"IdempotencyKey={idempotencyKey}";
+        return dbContext.AuditLogs.AnyAsync(
+            a => a.EntityType == nameof(LockerDispatch) &&
+                 a.EntityId == dispatchId &&
+                 a.Action == action &&
+                 a.Details == keyMarker,
+            cancellationToken);
+    }
+
+    private void AddDispatchIdempotencyKey(
+        Guid actorUserId,
+        Guid dispatchId,
+        string action,
+        string? idempotencyKey,
+        DateTimeOffset now)
+    {
+        if (idempotencyKey is null) return;
+        dbContext.AuditLogs.Add(new AuditLog
         {
-            await using IDbContextTransaction tx = await dbContext.Database.BeginTransactionAsync(cancellationToken);
-            if (lockerId.HasValue)
+            Id = Guid.NewGuid(),
+            ActorUserId = actorUserId,
+            Action = action,
+            EntityType = nameof(LockerDispatch),
+            EntityId = dispatchId,
+            Result = AuditLogResult.Succeeded,
+            Details = $"IdempotencyKey={idempotencyKey}",
+            OccurredAt = now
+        });
+    }
+
+    private async Task ExcludeWaitingMaintenanceAsync(Dictionary<Guid, Incident> byId, CancellationToken cancellationToken)
+    {
+        if (byId.Count == 0) return;
+        List<Guid> candidateIds = byId.Keys.ToList();
+        List<Guid> waitingIds = await dbContext.MaintenanceRequests
+            .Where(m => m.IncidentId.HasValue &&
+                        candidateIds.Contains(m.IncidentId.Value) &&
+                        (m.Status == MaintenanceStatus.Open || m.Status == MaintenanceStatus.InProgress))
+            .Select(m => m.IncidentId!.Value)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+        foreach (Guid id in waitingIds)
+        {
+            byId.Remove(id);
+        }
+    }
+
+    private Task<Guid?> ResolveDefaultOperatorAsync(Guid lockerId, DateTimeOffset now, CancellationToken cancellationToken) =>
+        dbContext.EffectiveOperatorAssignments(now)
+            .Where(assignment => assignment.LockerId == lockerId && assignment.RevokedAt == null)
+            .OrderBy(assignment => assignment.OperatorUserId)
+            .Select(assignment => (Guid?)assignment.OperatorUserId)
+            .FirstOrDefaultAsync(cancellationToken);
+
+    private async Task PersistCreatedIncidentAsync(
+        Incident incident,
+        Locker locker,
+        string notifType,
+        string notifTitle,
+        DateTimeOffset now,
+        bool notifyReporter,
+        CancellationToken cancellationToken)
+    {
+        List<Guid> pushIds = [];
+        IReadOnlyCollection<Guid> recipients = incident.AssignedOperatorUserId.HasValue
+            ? [incident.AssignedOperatorUserId.Value]
+            : await dbContext.Users
+                .Where(user => user.Role == UserRole.Administrator && user.Status == UserStatus.Active)
+                .Select(user => user.Id)
+                .ToListAsync(cancellationToken);
+        foreach (Guid recipient in recipients)
+        {
+            dbContext.Notifications.Add(CreateNotification(
+                recipient,
+                incident,
+                notifType,
+                notifTitle,
+                $"[{locker.Code}] {incident.Title}",
+                now));
+        }
+
+        if (incident.RequiresSiteVisit)
+        {
+            await ExecuteWithLockerDispatchLockAsync(locker.Id, async ct =>
             {
-                await LockerAvailability.LockScopeAsync(dbContext, lockerId.Value, cancellationToken);
-            }
-            await action(cancellationToken);
-            await tx.CommitAsync(cancellationToken);
+                await AttachOrCreateDispatchCoreAsync(dbContext, incident, locker, now, pushIds, notifyReporter, ct);
+                await dbContext.SaveChangesAsync(ct);
+            }, cancellationToken);
         }
         else
         {
-            if (lockerId.HasValue && dbContext.Database.IsRelational())
-            {
-                await LockerAvailability.LockScopeAsync(dbContext, lockerId.Value, cancellationToken);
-            }
-            await action(cancellationToken);
+            await dbContext.SaveChangesAsync(cancellationToken);
         }
+
+        await SendPushBatchAsync(pushIds, cancellationToken);
+        await PublishAsync(incident, cancellationToken);
     }
 
     private async Task ExecuteWithLockerDispatchLockAsync(
@@ -2099,15 +1998,7 @@ public sealed class IncidentService(
         bool notifyReporter,
         CancellationToken cancellationToken)
     {
-        LockerDispatch? existing = await dbContext.LockerDispatches
-            .Include(d => d.OperatorUser)
-                .ThenInclude(u => u!.ResidentProfile)
-            .Where(d => d.LockerId == locker.Id &&
-                        (d.Status == LockerDispatchStatus.Queued ||
-                         d.Status == LockerDispatchStatus.EnRoute ||
-                         d.Status == LockerDispatchStatus.OnSite))
-            .OrderByDescending(d => d.Status)
-            .ThenBy(d => d.CreatedAt)
+        LockerDispatch? existing = await ActiveDispatchesForLocker(dbContext, locker.Id)
             .FirstOrDefaultAsync(cancellationToken);
 
         if (existing is null)
@@ -2160,72 +2051,47 @@ public sealed class IncidentService(
             return;
         }
 
-        if (existing.Status == LockerDispatchStatus.EnRoute)
+        if (existing.Status is LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite)
         {
-            bool alreadySyncedEnRoute = incident.WorkflowStage == IncidentWorkflowStage.OperatorEnRoute &&
-                await dbContext.IncidentActions.AnyAsync(
-                    a => a.IncidentId == incident.Id &&
-                         (a.ActionType == "OperatorEnRoute" || a.ActionType == "DispatchSyncedEnRoute") &&
-                         (!existing.DepartedAt.HasValue || a.CreatedAt >= existing.DepartedAt.Value),
-                    cancellationToken);
-            incident.WorkflowStage = IncidentWorkflowStage.OperatorEnRoute;
-            if (alreadySyncedEnRoute)
-            {
-                return;
-            }
-
-            string etaText = existing.EstimatedArrivalAt.HasValue
-                ? $" (dự kiến đến lúc {existing.EstimatedArrivalAt.Value.ToOffset(TimeSpan.FromHours(7)):HH:mm})"
-                : string.Empty;
-            string note = $"Đã ghép vào chuyến hỗ trợ tại tủ {locker.Code}: nhân viên vận hành đang trên đường đến{etaText}.";
-            dbContext.IncidentActions.Add(new IncidentAction
-            {
-                Id = Guid.NewGuid(),
-                IncidentId = incident.Id,
-                ActionByUserId = existing.OperatorUserId,
-                ActionType = "DispatchSyncedEnRoute",
-                FromStatus = null,
-                ToStatus = null,
-                Notes = note,
-                CreatedAt = now,
-                IsPublic = true
-            });
-            if (notifyReporter && incident.ReporterUserId.HasValue)
-            {
-                AddResidentInAppAndPushStatic(
-                    dbContext,
-                    incident.ReporterUserId.Value,
-                    incident,
+            var (stage, primaryAction, syncedAction, cutoff, notifType, notifTitle, note) = existing.Status == LockerDispatchStatus.EnRoute
+                ? (
+                    IncidentWorkflowStage.OperatorEnRoute,
+                    "OperatorEnRoute",
+                    "DispatchSyncedEnRoute",
+                    existing.DepartedAt,
                     "IncidentOperatorEnRoute",
                     "Nhân viên đang đến tủ hỗ trợ",
-                    note,
-                    now,
-                    pushIds);
-            }
-        }
-        else if (existing.Status == LockerDispatchStatus.OnSite)
-        {
-            bool alreadySyncedOnSite = incident.WorkflowStage == IncidentWorkflowStage.OperatorOnSite &&
+                    $"Đã ghép vào chuyến hỗ trợ tại tủ {locker.Code}: nhân viên vận hành đang trên đường đến" +
+                    (existing.EstimatedArrivalAt.HasValue
+                        ? $" (dự kiến đến lúc {existing.EstimatedArrivalAt.Value.ToOffset(TimeSpan.FromHours(7)):HH:mm})."
+                        : "."))
+                : (
+                    IncidentWorkflowStage.OperatorOnSite,
+                    "OperatorOnSite",
+                    "DispatchSyncedOnSite",
+                    existing.ArrivedAt,
+                    "IncidentOperatorOnSite",
+                    "Nhân viên đang có mặt tại tủ",
+                    $"Đã tiếp nhận vào chuyến đang có mặt tại tủ {locker.Code}.");
+
+            bool alreadySynced = incident.WorkflowStage == stage &&
                 await dbContext.IncidentActions.AnyAsync(
                     a => a.IncidentId == incident.Id &&
-                         (a.ActionType == "OperatorOnSite" || a.ActionType == "DispatchSyncedOnSite") &&
-                         (!existing.ArrivedAt.HasValue || a.CreatedAt >= existing.ArrivedAt.Value),
+                         (a.ActionType == primaryAction || a.ActionType == syncedAction) &&
+                         (!cutoff.HasValue || a.CreatedAt >= cutoff.Value),
                     cancellationToken);
-            incident.WorkflowStage = IncidentWorkflowStage.OperatorOnSite;
-            if (alreadySyncedOnSite)
+            incident.WorkflowStage = stage;
+            if (alreadySynced)
             {
                 return;
             }
 
-            string note = $"Đã tiếp nhận vào chuyến đang có mặt tại tủ {locker.Code}.";
             dbContext.IncidentActions.Add(new IncidentAction
             {
                 Id = Guid.NewGuid(),
                 IncidentId = incident.Id,
                 ActionByUserId = existing.OperatorUserId,
-                ActionType = "DispatchSyncedOnSite",
-                FromStatus = null,
-                ToStatus = null,
+                ActionType = syncedAction,
                 Notes = note,
                 CreatedAt = now,
                 IsPublic = true
@@ -2233,14 +2099,7 @@ public sealed class IncidentService(
             if (notifyReporter && incident.ReporterUserId.HasValue)
             {
                 AddResidentInAppAndPushStatic(
-                    dbContext,
-                    incident.ReporterUserId.Value,
-                    incident,
-                    "IncidentOperatorOnSite",
-                    "Nhân viên đang có mặt tại tủ",
-                    note,
-                    now,
-                    pushIds);
+                    dbContext, incident.ReporterUserId.Value, incident, notifType, notifTitle, note, now, pushIds);
             }
         }
         else
@@ -2251,31 +2110,16 @@ public sealed class IncidentService(
 
     private async Task<List<Incident>> SyncLockerOpenSiteIncidentsAsync(LockerDispatch dispatch, CancellationToken cancellationToken)
     {
-        List<Incident> candidates = await dbContext.Incidents
+        Dictionary<Guid, Incident> byId = await dbContext.Incidents
             .Where(item => item.LockerId == dispatch.LockerId &&
                            item.LockerDispatchId == dispatch.Id &&
                            item.RequiresSiteVisit &&
                            item.Status == IncidentStatus.Investigating &&
                            item.WorkflowStage != IncidentWorkflowStage.WaitingMaintenance)
-            .ToListAsync(cancellationToken);
+            .ToDictionaryAsync(item => item.Id, cancellationToken);
 
-        if (candidates.Count == 0)
-        {
-            return candidates;
-        }
-
-        List<Guid> candidateIds = candidates.Select(c => c.Id).ToList();
-        List<Guid> waitingIds = await dbContext.MaintenanceRequests
-            .Where(m => m.IncidentId.HasValue &&
-                        candidateIds.Contains(m.IncidentId.Value) &&
-                        (m.Status == MaintenanceStatus.Open || m.Status == MaintenanceStatus.InProgress))
-            .Select(m => m.IncidentId!.Value)
-            .Distinct()
-            .ToListAsync(cancellationToken);
-
-        return waitingIds.Count == 0
-            ? candidates
-            : candidates.Where(c => !waitingIds.Contains(c.Id)).ToList();
+        await ExcludeWaitingMaintenanceAsync(byId, cancellationToken);
+        return byId.Values.ToList();
     }
 
     internal static async Task<bool> HasDispatchOutcomeAsync(
@@ -2474,15 +2318,6 @@ public sealed class IncidentService(
         return dispatch;
     }
 
-    private async Task<User> LoadActorAsync(Guid userId, CancellationToken cancellationToken) =>
-        await dbContext.Users
-            .AsNoTracking()
-            .Include(u => u.ResidentProfile)
-            .SingleAsync(u => u.Id == userId, cancellationToken);
-
-    private IQueryable<Incident> BaseIncidentQuery() =>
-        IncludeIncidentListRelations(dbContext.Incidents.AsNoTracking());
-
     private static IQueryable<Incident> IncludeIncidentListRelations(IQueryable<Incident> query) => query
         .Include(item => item.Locker)
         .Include(item => item.Parcel)
@@ -2547,7 +2382,7 @@ public sealed class IncidentService(
         return incidents.Select(incident =>
         {
             var (dueAt, isOverdue) = ComputeSlaDue(
-                incident.Type, incident.Status, incident.CreatedAt, incident.AcknowledgedAt, incident.AssignedOperatorUserId, slaContext, now);
+                incident.Type, incident.Status, incident.CreatedAt, incident.AcknowledgedAt, slaContext, now);
             IncidentPriority priority = IncidentSlaService.GetPriority(incident.Type);
             LockerDispatchSummaryDto? activeDispatch = incident.LockerDispatch is not null &&
                 incident.LockerDispatch.Status is LockerDispatchStatus.Queued or LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite
@@ -2675,16 +2510,8 @@ public sealed class IncidentService(
             ? incident.LockerDispatch
             : null;
         LockerDispatch? lockerActiveDispatch = linkedActiveDispatch ?? (incident.LockerId.HasValue
-            ? await dbContext.LockerDispatches
+            ? await ActiveDispatchesForLocker(dbContext, incident.LockerId.Value)
                 .AsNoTracking()
-                .Include(d => d.OperatorUser)
-                    .ThenInclude(u => u!.ResidentProfile)
-                .Where(d => d.LockerId == incident.LockerId.Value &&
-                            (d.Status == LockerDispatchStatus.Queued ||
-                             d.Status == LockerDispatchStatus.EnRoute ||
-                             d.Status == LockerDispatchStatus.OnSite))
-                .OrderByDescending(d => d.Status)
-                .ThenBy(d => d.CreatedAt)
                 .FirstOrDefaultAsync(cancellationToken)
             : null);
 
@@ -2698,7 +2525,7 @@ public sealed class IncidentService(
 
         IncidentPriority priority = IncidentSlaService.GetPriority(incident.Type);
         var (dueAt, isOverdue) = ComputeSlaDue(
-            incident.Type, incident.Status, incident.CreatedAt, incident.AcknowledgedAt, incident.AssignedOperatorUserId, slaContext, now);
+            incident.Type, incident.Status, incident.CreatedAt, incident.AcknowledgedAt, slaContext, now);
         string category = incident.Category ?? IncidentPlaybookCatalog.InferFromType(incident.Type).Category;
         (string? reporterName, string? reporterPhone) = ResolveReporterContact(incident);
 
@@ -2812,21 +2639,12 @@ public sealed class IncidentService(
         }
 
         bool showEta = dispatch.Status is LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite;
-        DateTimeOffset? lastReopenAt = incident.Actions
-            .Where(a => a.ActionType == "StatusChanged" &&
-                        a.FromStatus == IncidentStatus.Escalated &&
-                        a.ToStatus == IncidentStatus.Investigating)
-            .OrderByDescending(a => a.CreatedAt)
-            .Select(a => (DateTimeOffset?)a.CreatedAt)
-            .FirstOrDefault();
-        DateTimeOffset? lastPostMaintAt = incident.Actions
-            .Where(a => a.ActionType is "MaintenanceClosed" or "MaintenanceCancelled")
-            .OrderByDescending(a => a.CreatedAt)
-            .Select(a => (DateTimeOffset?)a.CreatedAt)
-            .FirstOrDefault();
-        DateTimeOffset? cycleResetAt = lastReopenAt.HasValue && lastPostMaintAt.HasValue
-            ? (lastReopenAt.Value > lastPostMaintAt.Value ? lastReopenAt.Value : lastPostMaintAt.Value)
-            : lastReopenAt ?? lastPostMaintAt;
+        DateTimeOffset? cycleResetAt = incident.Actions
+            .Where(a => (a.ActionType == "StatusChanged" &&
+                         a.FromStatus == IncidentStatus.Escalated &&
+                         a.ToStatus == IncidentStatus.Investigating) ||
+                        a.ActionType is "MaintenanceClosed" or "MaintenanceCancelled")
+            .Max(a => (DateTimeOffset?)a.CreatedAt);
 
         DateTimeOffset? ticketDepartedAt = null;
         if (showEta)
@@ -2836,42 +2654,24 @@ public sealed class IncidentService(
             {
                 cycleFloor = dispatch.DepartedAt.Value;
             }
-            if (dispatch.Status == LockerDispatchStatus.EnRoute)
-            {
-                ticketDepartedAt = incident.Actions
-                    .Where(a => a.ActionType is "OperatorEnRoute" or "DispatchSyncedEnRoute" &&
-                                a.CreatedAt >= cycleFloor)
-                    .OrderByDescending(a => a.CreatedAt)
-                    .Select(a => (DateTimeOffset?)a.CreatedAt)
-                    .FirstOrDefault() ?? dispatch.DepartedAt;
-            }
-            else
-            {
-                // Keep LateJoinAtOnSite and post-maintenance OnSite returns without a stale departure milestone.
-                ticketDepartedAt = incident.Actions
-                    .Where(a => a.ActionType is "OperatorEnRoute" or "DispatchSyncedEnRoute" &&
-                                a.CreatedAt >= cycleFloor)
-                    .OrderByDescending(a => a.CreatedAt)
-                    .Select(a => (DateTimeOffset?)a.CreatedAt)
-                    .FirstOrDefault();
-            }
+            DateTimeOffset? departedActionAt = incident.Actions
+                .Where(a => a.ActionType is "OperatorEnRoute" or "DispatchSyncedEnRoute" && a.CreatedAt >= cycleFloor)
+                .Max(a => (DateTimeOffset?)a.CreatedAt);
+            // Keep LateJoinAtOnSite and post-maintenance OnSite returns without a stale departure milestone.
+            ticketDepartedAt = dispatch.Status == LockerDispatchStatus.EnRoute
+                ? departedActionAt ?? dispatch.DepartedAt
+                : departedActionAt;
         }
 
         DateTimeOffset? ticketArrivedAt = null;
         if (dispatch.Status == LockerDispatchStatus.OnSite)
         {
-            DateTimeOffset arriveFloor = cycleResetAt ?? DateTimeOffset.MinValue;
             DateTimeOffset tripArriveFloor = dispatch.ArrivedAt ?? dispatch.CreatedAt;
-            if (tripArriveFloor > arriveFloor)
-            {
-                arriveFloor = tripArriveFloor;
-            }
+            DateTimeOffset arriveFloor = cycleResetAt > tripArriveFloor ? cycleResetAt.Value : tripArriveFloor;
             ticketArrivedAt = incident.Actions
-                .Where(a => a.ActionType is "OperatorOnSite" or "DispatchSyncedOnSite" &&
-                            a.CreatedAt >= arriveFloor)
-                .OrderByDescending(a => a.CreatedAt)
-                .Select(a => (DateTimeOffset?)a.CreatedAt)
-                .FirstOrDefault() ?? (cycleResetAt.HasValue && cycleResetAt.Value > tripArriveFloor ? cycleResetAt : dispatch.ArrivedAt);
+                .Where(a => a.ActionType is "OperatorOnSite" or "DispatchSyncedOnSite" && a.CreatedAt >= arriveFloor)
+                .Max(a => (DateTimeOffset?)a.CreatedAt)
+                ?? (cycleResetAt > tripArriveFloor ? cycleResetAt : dispatch.ArrivedAt);
         }
         return new LockerDispatchSummaryDto(
             dispatch.Id,
@@ -2886,43 +2686,25 @@ public sealed class IncidentService(
             dispatch.Version);
     }
 
-    private static readonly HashSet<string> PublicMilestoneActionTypes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Created",
-        "StatusChanged",
-        "SiteVisitRequested",
-        "DispatchAssigned",
-        "OperatorEnRoute",
-        "DispatchEtaUpdated",
-        "OperatorOnSite",
-        "DispatchSynced",
-        "DispatchSyncedEnRoute",
-        "DispatchSyncedOnSite",
-        "MaintenanceCreated",
-        "MaintenanceClosed",
-        "MaintenanceCancelled",
-        "EmergencyUnlockAttempted",
-        "SiteVisitAutoQueued",
-        "AutoResolved"
-    };
-
     private static List<IncidentActionResponse> MapPublicActions(IEnumerable<IncidentAction> actions, Incident incident) =>
         actions
-            .Where(a => a.IsPublic && PublicMilestoneActionTypes.Contains(a.ActionType))
+            .Where(a => a.IsPublic)
             .OrderBy(a => a.CreatedAt)
-            .Select(a => new IncidentActionResponse(
-                a.Id,
+            .Select(a => (Action: a, Note: FormatPublicMilestoneNote(a, incident)))
+            .Where(x => x.Note is not null)
+            .Select(x => new IncidentActionResponse(
+                x.Action.Id,
                 Guid.Empty,
                 SystemActorName,
-                a.ActionType,
-                a.FromStatus,
-                a.ToStatus,
-                FormatPublicMilestoneNote(a, incident),
-                a.CreatedAt,
+                x.Action.ActionType,
+                x.Action.FromStatus,
+                x.Action.ToStatus,
+                x.Note,
+                x.Action.CreatedAt,
                 true))
             .ToList();
 
-    private static string FormatPublicMilestoneNote(IncidentAction action, Incident incident) => action.ActionType switch
+    private static string? FormatPublicMilestoneNote(IncidentAction action, Incident incident) => action.ActionType switch
     {
         "Created" => "Hệ thống đã nhận báo cáo.",
         "StatusChanged" when action.ToStatus == IncidentStatus.Investigating => "Nhân viên vận hành đã tiếp nhận và đang kiểm tra sự cố.",
@@ -2931,6 +2713,7 @@ public sealed class IncidentService(
             incident.Status == IncidentStatus.Resolved && !string.IsNullOrWhiteSpace(incident.ResolutionSummary)
                 ? incident.ResolutionSummary
                 : "Sự cố đã được giải quyết.",
+        "StatusChanged" => string.Empty,
         "SiteVisitRequested" => "Sự cố đã được xếp lịch hỗ trợ kiểm tra trực tiếp tại tủ.",
         "DispatchAssigned" => "Đã phân công nhân viên hỗ trợ đến tủ.",
         "OperatorEnRoute" => "Nhân viên vận hành đang di chuyển đến tủ.",
@@ -2947,7 +2730,7 @@ public sealed class IncidentService(
         "EmergencyUnlockAttempted" => "Đã thử mở khóa ngăn tủ từ xa.",
         "SiteVisitAutoQueued" => "Đã xếp lịch nhân viên đến tủ kiểm tra.",
         "AutoResolved" => "Sự cố đã được tự động đóng sau khi thiết bị xác nhận an toàn.",
-        _ => string.Empty
+        _ => null
     };
 
     private static bool MatchesGuestSession(Incident incident, string sessionHash)
@@ -3046,47 +2829,43 @@ public sealed class IncidentService(
             actions.Add("create_maintenance");
         }
 
-        LockerDispatch? activeDispatch = activeLockerDispatch is not null &&
-            activeLockerDispatch.Status is LockerDispatchStatus.Queued or LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite
-            ? activeLockerDispatch
-            : null;
-        bool isAttachedToActiveDispatch = activeDispatch is not null && incident.LockerDispatchId == activeDispatch.Id;
+        bool isAttachedToActiveDispatch = activeLockerDispatch is not null && incident.LockerDispatchId == activeLockerDispatch.Id;
 
         bool canStartSiteVisit = isOperator &&
             incident.Status == IncidentStatus.Investigating &&
             incident.WorkflowStage != IncidentWorkflowStage.WaitingMaintenance &&
             !hasOpenMaintenance &&
             incident.LockerId.HasValue &&
-            (activeDispatch is null ||
-             (activeDispatch.Status == LockerDispatchStatus.Queued &&
-              (!activeDispatch.OperatorUserId.HasValue || activeDispatch.OperatorUserId == viewerUserId)) ||
+            (activeLockerDispatch is null ||
+             (activeLockerDispatch.Status == LockerDispatchStatus.Queued &&
+              (!activeLockerDispatch.OperatorUserId.HasValue || activeLockerDispatch.OperatorUserId == viewerUserId)) ||
              (!isAttachedToActiveDispatch &&
-              activeDispatch.Status is LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite));
+              activeLockerDispatch.Status is LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite));
         if (canStartSiteVisit)
         {
             actions.Add("start_site_visit");
         }
 
-        if (activeDispatch is not null && isAttachedToActiveDispatch)
+        if (activeLockerDispatch is not null && isAttachedToActiveDispatch)
         {
-            if (isAdmin && activeDispatch.Status == LockerDispatchStatus.Queued)
+            if (isAdmin && activeLockerDispatch.Status == LockerDispatchStatus.Queued)
             {
                 actions.Add("assign_dispatch");
             }
-            if (canStartSiteVisit && activeDispatch.Status == LockerDispatchStatus.Queued)
+            if (canStartSiteVisit && activeLockerDispatch.Status == LockerDispatchStatus.Queued)
             {
                 actions.Add("depart_dispatch");
             }
-            if (isOperator && activeDispatch.OperatorUserId == viewerUserId)
+            if (isOperator && activeLockerDispatch.OperatorUserId == viewerUserId)
             {
-                if (activeDispatch.Status == LockerDispatchStatus.EnRoute)
+                if (activeLockerDispatch.Status == LockerDispatchStatus.EnRoute)
                 {
                     actions.Add("arrive_dispatch");
                     actions.Add("update_dispatch_eta");
                 }
             }
-            if ((isAdmin || (isOperator && activeDispatch.OperatorUserId == viewerUserId)) &&
-                activeDispatch.Status is LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite)
+            if ((isAdmin || (isOperator && activeLockerDispatch.OperatorUserId == viewerUserId)) &&
+                activeLockerDispatch.Status is LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite)
             {
                 actions.Add("complete_dispatch");
             }
@@ -3126,26 +2905,22 @@ public sealed class IncidentService(
                 : "Đang chờ hoàn tất phiếu bảo trì.";
         }
 
-        LockerDispatch? activeDispatch = activeLockerDispatch is not null &&
-            activeLockerDispatch.Status is LockerDispatchStatus.Queued or LockerDispatchStatus.EnRoute or LockerDispatchStatus.OnSite
-            ? activeLockerDispatch
-            : null;
-        bool isAttachedToActiveDispatch = activeDispatch is not null && incident.LockerDispatchId == activeDispatch.Id;
+        bool isAttachedToActiveDispatch = activeLockerDispatch is not null && incident.LockerDispatchId == activeLockerDispatch.Id;
 
-        if (activeDispatch is not null && isAttachedToActiveDispatch)
+        if (activeLockerDispatch is not null && isAttachedToActiveDispatch)
         {
-            string? dispatchAssignee = activeDispatch.OperatorUser is not null
-                ? GetUserName(activeDispatch.OperatorUser)
+            string? dispatchAssignee = activeLockerDispatch.OperatorUser is not null
+                ? GetUserName(activeLockerDispatch.OperatorUser)
                 : null;
-            return activeDispatch.Status switch
+            return activeLockerDispatch.Status switch
             {
                 LockerDispatchStatus.Queued when incident.Status == IncidentStatus.Open =>
                     "Tiếp nhận sự cố trước khi bắt đầu đến tủ.",
-                LockerDispatchStatus.Queued when !activeDispatch.OperatorUserId.HasValue =>
+                LockerDispatchStatus.Queued when !activeLockerDispatch.OperatorUserId.HasValue =>
                     viewerRole == nameof(UserRole.Administrator)
                         ? "Chờ tới tủ — Operator phụ trách tủ có thể bấm Bắt đầu đến tủ hoặc Admin giao chuyến."
                         : "Chờ tới tủ — bấm Bắt đầu đến tủ và chọn thời gian dự kiến khi xuất phát.",
-                LockerDispatchStatus.Queued when activeDispatch.OperatorUserId == viewerUserId =>
+                LockerDispatchStatus.Queued when activeLockerDispatch.OperatorUserId == viewerUserId =>
                     "Chuyến đã giao cho bạn — bấm Bắt đầu đến tủ và chọn thời gian dự kiến khi xuất phát.",
                 LockerDispatchStatus.Queued =>
                     dispatchAssignee is not null
@@ -3156,10 +2931,10 @@ public sealed class IncidentService(
                 LockerDispatchStatus.EnRoute =>
                     $"{dispatchAssignee ?? "Nhân viên vận hành"} đang di chuyển tới tủ.",
                 LockerDispatchStatus.OnSite when incident.Status == IncidentStatus.Open =>
-                    activeDispatch.OperatorUserId == viewerUserId
+                    activeLockerDispatch.OperatorUserId == viewerUserId
                         ? "Đã tới tủ — bấm Tiếp nhận để kiểm tra và ghi kết quả sự cố."
                         : $"{dispatchAssignee ?? "Nhân viên vận hành"} đã có mặt tại tủ — cần tiếp nhận và ghi kết quả sự cố.",
-                LockerDispatchStatus.OnSite when activeDispatch.OperatorUserId == viewerUserId =>
+                LockerDispatchStatus.OnSite when activeLockerDispatch.OperatorUserId == viewerUserId =>
                     "Đã tới tủ — kiểm tra và ghi kết quả từng sự cố.",
                 LockerDispatchStatus.OnSite =>
                     $"{dispatchAssignee ?? "Nhân viên vận hành"} đã có mặt tại tủ — đang kiểm tra và chờ ghi kết quả sự cố.",
@@ -3168,13 +2943,13 @@ public sealed class IncidentService(
         }
 
         if (incident.Status == IncidentStatus.Investigating &&
-            activeDispatch is not null &&
-            activeDispatch.Status == LockerDispatchStatus.Queued &&
-            activeDispatch.OperatorUserId.HasValue &&
-            activeDispatch.OperatorUserId != viewerUserId)
+            activeLockerDispatch is not null &&
+            activeLockerDispatch.Status == LockerDispatchStatus.Queued &&
+            activeLockerDispatch.OperatorUserId.HasValue &&
+            activeLockerDispatch.OperatorUserId != viewerUserId)
         {
-            string queuedAssignee = activeDispatch.OperatorUser is not null
-                ? GetUserName(activeDispatch.OperatorUser)
+            string queuedAssignee = activeLockerDispatch.OperatorUser is not null
+                ? GetUserName(activeLockerDispatch.OperatorUser)
                 : "nhân viên vận hành khác";
             return $"Tủ đang có chuyến chờ giao cho {queuedAssignee} — chưa thể tự xuất phát cho sự cố này.";
         }
@@ -3194,7 +2969,7 @@ public sealed class IncidentService(
     {
         List<Incident> activeIncidents = dispatch.Incidents
             .Where(i => i.Status != IncidentStatus.Resolved)
-            .OrderBy(i => PriorityRank(IncidentSlaService.GetPriority(i.Type).ToString()))
+            .OrderBy(i => IncidentSlaService.GetPriority(i.Type))
             .ThenBy(i => i.CreatedAt)
             .ToList();
 
@@ -3202,7 +2977,7 @@ public sealed class IncidentService(
         {
             IncidentPriority priority = IncidentSlaService.GetPriority(i.Type);
             var (dueAt, isOverdue) = ComputeSlaDue(
-                i.Type, i.Status, i.CreatedAt, i.AcknowledgedAt, i.AssignedOperatorUserId, slaContext, now);
+                i.Type, i.Status, i.CreatedAt, i.AcknowledgedAt, slaContext, now);
             return new LockerDispatchIncidentItemDto(
                 i.Id,
                 string.IsNullOrEmpty(i.ReferenceCode) ? MakeReferenceCode(i.Id) : i.ReferenceCode,
@@ -3219,14 +2994,8 @@ public sealed class IncidentService(
                 isOverdue);
         }).ToList();
 
-        string highestPriority = mappedIncidents.Count > 0
-            ? mappedIncidents.OrderBy(i => PriorityRank(i.Priority)).First().Priority
-            : "Medium";
-        DateTimeOffset? earliestDue = mappedIncidents
-            .Where(i => i.DueAt.HasValue)
-            .Select(i => i.DueAt)
-            .OrderBy(d => d)
-            .FirstOrDefault();
+        string highestPriority = mappedIncidents.FirstOrDefault()?.Priority ?? "Medium";
+        DateTimeOffset? earliestDue = mappedIncidents.Min(i => i.DueAt);
         bool anyOverdue = mappedIncidents.Any(i => i.IsOverdue);
         int affectedResidents = activeIncidents
             .Where(i => i.ReporterUserId.HasValue)
@@ -3282,7 +3051,6 @@ public sealed class IncidentService(
         IncidentStatus status,
         DateTimeOffset createdAt,
         DateTimeOffset? acknowledgedAt,
-        Guid? assignedOperatorUserId,
         SlaPolicyContext context,
         DateTimeOffset now)
     {
@@ -3308,14 +3076,6 @@ public sealed class IncidentService(
         _ => 4
     };
 
-    private static int PriorityRank(string priority) => priority switch
-    {
-        "Critical" => 0,
-        "High" => 1,
-        "Medium" => 2,
-        _ => 3
-    };
-
     private static string MakeReferenceCode(Guid id) => $"INC-{id.ToString("N")[..8].ToUpperInvariant()}";
 
     private static bool IsValidTransition(IncidentStatus current, IncidentStatus next, string role) =>
@@ -3328,16 +3088,6 @@ public sealed class IncidentService(
             _ => false
         };
 
-    private void AddResidentInAppAndPush(
-        Guid userId,
-        Incident incident,
-        string type,
-        string title,
-        string message,
-        DateTimeOffset now,
-        List<Guid> pushIds) =>
-        AddResidentInAppAndPushStatic(dbContext, userId, incident, type, title, message, now, pushIds);
-
     private static void AddResidentInAppAndPushStatic(
         ApplicationDbContext dbContext,
         Guid userId,
@@ -3349,20 +3099,7 @@ public sealed class IncidentService(
         List<Guid> pushIds)
     {
         dbContext.Notifications.Add(CreateNotification(userId, incident, type, title, message, now));
-        Notification push = new()
-        {
-            Id = Guid.NewGuid(),
-            UserId = userId,
-            IncidentId = incident.Id,
-            ParcelId = incident.ParcelId,
-            PaymentTransactionId = incident.PaymentTransactionId,
-            Type = type,
-            Channel = NotificationChannel.Push,
-            Title = title,
-            Message = message,
-            DeliveryStatus = NotificationDeliveryStatus.Pending,
-            CreatedAt = now
-        };
+        Notification push = CreateNotification(userId, incident, type, title, message, now, NotificationChannel.Push);
         dbContext.Notifications.Add(push);
         pushIds.Add(push.Id);
     }
@@ -3382,7 +3119,8 @@ public sealed class IncidentService(
         string type,
         string title,
         string message,
-        DateTimeOffset now) => new()
+        DateTimeOffset now,
+        NotificationChannel channel = NotificationChannel.InApp) => new()
         {
             Id = Guid.NewGuid(),
             UserId = userId,
@@ -3390,11 +3128,13 @@ public sealed class IncidentService(
             ParcelId = incident.ParcelId,
             PaymentTransactionId = incident.PaymentTransactionId,
             Type = type,
-            Channel = NotificationChannel.InApp,
+            Channel = channel,
             Title = title,
             Message = message,
-            DeliveryStatus = NotificationDeliveryStatus.Sent,
-            SentAt = now,
+            DeliveryStatus = channel == NotificationChannel.Push
+                ? NotificationDeliveryStatus.Pending
+                : NotificationDeliveryStatus.Sent,
+            SentAt = channel == NotificationChannel.Push ? null : now,
             CreatedAt = now
         };
 

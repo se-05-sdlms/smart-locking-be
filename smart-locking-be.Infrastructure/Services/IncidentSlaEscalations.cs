@@ -40,14 +40,7 @@ internal static class IncidentSlaEscalations
     internal static string DisplayActionType(string actionType) =>
         actionType is AcknowledgeBreach or ResolveBreach ? "StatusChanged" : actionType;
 
-    internal static DateTimeOffset After(DateTimeOffset now, DateTimeOffset? earlier)
-    {
-        if (earlier is not DateTimeOffset previous)
-        {
-            return now;
-        }
+    internal static DateTimeOffset After(DateTimeOffset now, DateTimeOffset? earlier) =>
         // PostgreSQL stores timestamps to microsecond precision.
-        DateTimeOffset firstLaterInstant = previous.AddTicks(10);
-        return firstLaterInstant > now ? firstLaterInstant : now;
-    }
+        earlier is { } prev && prev.AddTicks(10) > now ? prev.AddTicks(10) : now;
 }

@@ -16,7 +16,7 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                 table: "IncidentAction",
                 type: "boolean",
                 nullable: false,
-                defaultValue: true);
+                defaultValue: false);
 
             migrationBuilder.AddColumn<DateTimeOffset>(
                 name: "AcknowledgedAt",
@@ -29,6 +29,13 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                 table: "Incident",
                 type: "character varying",
                 maxLength: 100,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "GuestLookupTokenHash",
+                table: "Incident",
+                type: "character varying",
+                maxLength: 128,
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
@@ -73,12 +80,15 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                     Id = table.Column<Guid>(type: "uuid", nullable: false),
                     LockerId = table.Column<Guid>(type: "uuid", nullable: false),
                     OperatorUserId = table.Column<Guid>(type: "uuid", nullable: true),
+                    AssignedByUserId = table.Column<Guid>(type: "uuid", nullable: true),
                     Status = table.Column<string>(type: "character varying", nullable: false),
                     EstimatedMinutes = table.Column<int>(type: "integer", nullable: true),
                     EstimatedArrivalAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                     DepartedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                     ArrivedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                     CompletedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                    AssignedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                    Version = table.Column<int>(type: "integer", nullable: false, defaultValue: 1),
                     Notes = table.Column<string>(type: "character varying", maxLength: 2000, nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
@@ -93,12 +103,23 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                         principalColumn: "Id",
                         onDelete: ReferentialAction.Restrict);
                     table.ForeignKey(
+                        name: "FK_LockerDispatch_User_AssignedByUserId",
+                        column: x => x.AssignedByUserId,
+                        principalTable: "User",
+                        principalColumn: "Id",
+                        onDelete: ReferentialAction.SetNull);
+                    table.ForeignKey(
                         name: "FK_LockerDispatch_User_OperatorUserId",
                         column: x => x.OperatorUserId,
                         principalTable: "User",
                         principalColumn: "Id",
                         onDelete: ReferentialAction.SetNull);
                 });
+
+            migrationBuilder.CreateIndex(
+                name: "IX_Incident_GuestLookupTokenHash",
+                table: "Incident",
+                column: "GuestLookupTokenHash");
 
             migrationBuilder.CreateIndex(
                 name: "IX_Incident_LockerDispatchId",
@@ -111,6 +132,11 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                 column: "ReferenceCode");
 
             migrationBuilder.CreateIndex(
+                name: "IX_LockerDispatch_AssignedByUserId",
+                table: "LockerDispatch",
+                column: "AssignedByUserId");
+
+            migrationBuilder.CreateIndex(
                 name: "IX_LockerDispatch_LockerId_Status",
                 table: "LockerDispatch",
                 columns: new[] { "LockerId", "Status" });
@@ -119,6 +145,13 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                 name: "IX_LockerDispatch_OperatorUserId_Status",
                 table: "LockerDispatch",
                 columns: new[] { "OperatorUserId", "Status" });
+
+            migrationBuilder.CreateIndex(
+                name: "UX_LockerDispatch_LockerId_Active",
+                table: "LockerDispatch",
+                column: "LockerId",
+                unique: true,
+                filter: "\"Status\" IN ('Queued', 'EnRoute', 'OnSite')");
 
             migrationBuilder.AddForeignKey(
                 name: "FK_Incident_LockerDispatch_LockerDispatchId",
@@ -152,6 +185,25 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                     ELSE 'Remote'
                 END
                 WHERE "HandlingMode" = '' OR "HandlingMode" IS NULL;
+
+                -- Legacy history defaults to internal; only keep proven public milestones visible.
+                UPDATE "IncidentAction"
+                SET "IsPublic" = CASE
+                    WHEN "ActionType" IN (
+                        'Created',
+                        'SiteVisitRequested',
+                        'DispatchAssigned',
+                        'OperatorEnRoute',
+                        'OperatorOnSite',
+                        'DispatchSynced',
+                        'MaintenanceCreated',
+                        'EmergencyUnlockAttempted',
+                        'SiteVisitAutoQueued',
+                        'AutoResolved'
+                    ) THEN TRUE
+                    WHEN "ActionType" = 'StatusChanged' AND COALESCE("ToStatus", '') <> 'Escalated' THEN TRUE
+                    ELSE FALSE
+                END;
                 """);
         }
 
@@ -164,6 +216,10 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
 
             migrationBuilder.DropTable(
                 name: "LockerDispatch");
+
+            migrationBuilder.DropIndex(
+                name: "IX_Incident_GuestLookupTokenHash",
+                table: "Incident");
 
             migrationBuilder.DropIndex(
                 name: "IX_Incident_LockerDispatchId",
@@ -183,6 +239,10 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
 
             migrationBuilder.DropColumn(
                 name: "Category",
+                table: "Incident");
+
+            migrationBuilder.DropColumn(
+                name: "GuestLookupTokenHash",
                 table: "Incident");
 
             migrationBuilder.DropColumn(

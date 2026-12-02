@@ -10,7 +10,6 @@ internal static class IncidentPlaybookCatalog
 {
     public sealed record CategoryDefinition(
         string Category,
-        string CanonicalType,
         string Label,
         IncidentHandlingMode HandlingMode,
         bool DefaultRequiresSiteVisit,
@@ -21,7 +20,6 @@ internal static class IncidentPlaybookCatalog
     [
         new(
             "CannotOpenCompartment",
-            "Compartment",
             "Không mở được ngăn / Kẹt cửa",
             IncidentHandlingMode.RemoteThenOnSite,
             false,
@@ -34,7 +32,6 @@ internal static class IncidentPlaybookCatalog
             ]),
         new(
             "LockerMalfunction",
-            "Locker",
             "Tủ lỗi / Mất điện / Ngưng hoạt động",
             IncidentHandlingMode.OnSiteRequired,
             true,
@@ -45,7 +42,6 @@ internal static class IncidentPlaybookCatalog
                 new(3, "Xử lý hoặc lập phiếu bảo trì", "Khắc phục tại chỗ hoặc tạo phiếu bảo trì nếu cần thay thế linh kiện rồi cập nhật kết quả.")
             ]),
         new(
-            "DoorOpenTooLong",
             "DoorOpenTooLong",
             "Cửa ngăn mở quá lâu",
             IncidentHandlingMode.OnSiteRequired,
@@ -58,7 +54,6 @@ internal static class IncidentPlaybookCatalog
             ]),
         new(
             "RetrievalIssue",
-            "Retrieval",
             "Sự cố khi nhận hàng",
             IncidentHandlingMode.RemoteThenOnSite,
             false,
@@ -70,7 +65,6 @@ internal static class IncidentPlaybookCatalog
             ]),
         new(
             "ParcelIssue",
-            "Parcel",
             "Sự cố bưu kiện",
             IncidentHandlingMode.Remote,
             false,
@@ -82,7 +76,6 @@ internal static class IncidentPlaybookCatalog
             ]),
         new(
             "ReturnIssue",
-            "Return",
             "Sự cố gửi trả hàng",
             IncidentHandlingMode.RemoteThenOnSite,
             false,
@@ -94,7 +87,6 @@ internal static class IncidentPlaybookCatalog
             ]),
         new(
             "PaymentIssue",
-            "Payment",
             "Sự cố thanh toán / Phí quá hạn",
             IncidentHandlingMode.Remote,
             false,
@@ -104,7 +96,6 @@ internal static class IncidentPlaybookCatalog
                 new(2, "Hướng dẫn hoặc chuyển cấp Admin", "Nếu đã trừ tiền nhưng chưa cập nhật hoặc cần hoàn/điều chỉnh phí, chuyển cấp lên Quản trị viên.")
             ]),
         new(
-            "Other",
             "Other",
             "Vấn đề khác",
             IncidentHandlingMode.Remote,

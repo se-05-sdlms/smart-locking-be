@@ -61,73 +61,59 @@ public sealed class IncidentSlaService(
         foreach (var candidate in openCandidates)
         {
             Incident? publishedEscalation = null;
-            await using var tx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
-                ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
-                : null;
-            if (candidate.LockerId.HasValue && dbContext.Database.IsRelational())
+            await LockerAvailability.ExecuteWithLockerLockOptionalAsync(dbContext, candidate.LockerId, async ct =>
             {
-                await LockerAvailability.LockScopeAsync(dbContext, candidate.LockerId.Value, cancellationToken);
-            }
+                Incident? incident = await dbContext.Incidents
+                    .SingleOrDefaultAsync(item => item.Id == candidate.Id, ct);
+                if (incident is null) return;
+                if (dbContext.Database.IsRelational())
+                {
+                    await dbContext.Entry(incident).ReloadAsync(ct);
+                }
+                if (incident.Status is not (IncidentStatus.Open or IncidentStatus.Investigating)) return;
 
-            Incident? incident = await dbContext.Incidents
-                .SingleOrDefaultAsync(item => item.Id == candidate.Id, cancellationToken);
-            if (incident is null)
-            {
-                if (tx is not null) await tx.CommitAsync(cancellationToken);
-                continue;
-            }
-            if (dbContext.Database.IsRelational())
-            {
-                await dbContext.Entry(incident).ReloadAsync(cancellationToken);
-            }
-            if (incident.Status is not (IncidentStatus.Open or IncidentStatus.Investigating))
-            {
-                if (tx is not null) await tx.CommitAsync(cancellationToken);
-                continue;
-            }
+                DateTimeOffset now = timeProvider.GetUtcNow();
+                SystemPolicy? policy = await dbContext.SystemPolicies.AsNoTracking().SingleOrDefaultAsync(item => item.IsActive &&
+                    item.EffectiveFrom <= now && (item.EffectiveTo == null || now < item.EffectiveTo), ct);
+                IncidentPriority priority = GetPriority(incident.Type);
+                SlaTargets targets = TargetsFor(priority, policy, settings);
+                TimeSpan sinceCreated = now - incident.CreatedAt;
+                TimeSpan acknowledgeLimit = TimeSpan.FromMinutes(targets.AcknowledgeMinutes);
+                TimeSpan resolveLimit = TimeSpan.FromMinutes(targets.ResolveMinutes);
+                bool awaitingAcknowledge = incident.Status == IncidentStatus.Open && incident.AcknowledgedAt is null;
 
-            DateTimeOffset now = timeProvider.GetUtcNow();
-            SystemPolicy? policy = await dbContext.SystemPolicies.AsNoTracking().SingleOrDefaultAsync(item => item.IsActive &&
-                item.EffectiveFrom <= now && (item.EffectiveTo == null || now < item.EffectiveTo), cancellationToken);
-            IncidentPriority priority = GetPriority(incident.Type);
-            SlaTargets targets = TargetsFor(priority, policy, settings);
-            TimeSpan sinceCreated = now - incident.CreatedAt;
-            TimeSpan acknowledgeLimit = TimeSpan.FromMinutes(targets.AcknowledgeMinutes);
-            TimeSpan resolveLimit = TimeSpan.FromMinutes(targets.ResolveMinutes);
-            bool awaitingAcknowledge = incident.Status == IncidentStatus.Open && incident.AcknowledgedAt is null;
+                (string Action, string Reason)? breach = null;
+                if (awaitingAcknowledge && sinceCreated >= acknowledgeLimit)
+                {
+                    breach = (IncidentSlaEscalations.AcknowledgeBreach,
+                        $"Quá hạn tiếp nhận {targets.AcknowledgeMinutes} phút (mức {priority})");
+                }
+                else if (sinceCreated >= resolveLimit)
+                {
+                    breach = (IncidentSlaEscalations.ResolveBreach,
+                        $"Quá hạn giải quyết {targets.ResolveMinutes} phút (mức {priority})");
+                }
 
-            (string Action, string Reason)? breach = null;
-            if (awaitingAcknowledge && sinceCreated >= acknowledgeLimit)
-            {
-                breach = (IncidentSlaEscalations.AcknowledgeBreach,
-                    $"Quá hạn tiếp nhận {targets.AcknowledgeMinutes} phút (mức {priority})");
-            }
-            else if (sinceCreated >= resolveLimit)
-            {
-                breach = (IncidentSlaEscalations.ResolveBreach,
-                    $"Quá hạn giải quyết {targets.ResolveMinutes} phút (mức {priority})");
-            }
+                if (breach is { } overdue && !await HasRecordedBreachAsync(incident, overdue.Action, ct))
+                {
+                    await EscalateUnderLockAsync(incident, overdue.Reason, overdue.Action, now, ct);
+                    escalated++;
+                    publishedEscalation = incident;
+                }
+                else if (awaitingAcknowledge && sinceCreated < acknowledgeLimit && sinceCreated >= acknowledgeLimit * warningFraction &&
+                         await WarnAsync(incident, AcknowledgeWarningType,
+                             $"Sự cố '{incident.Title}' sắp quá hạn tiếp nhận ({priority}).", now, ct))
+                {
+                    warned++;
+                }
+                else if (sinceCreated < resolveLimit && sinceCreated >= resolveLimit * warningFraction &&
+                         await WarnAsync(incident, ResolveWarningType,
+                             $"Sự cố '{incident.Title}' sắp quá hạn giải quyết ({priority}).", now, ct))
+                {
+                    warned++;
+                }
+            }, cancellationToken);
 
-            if (breach is { } overdue && !await HasRecordedBreachAsync(incident, overdue.Action, cancellationToken))
-            {
-                await EscalateUnderLockAsync(incident, overdue.Reason, overdue.Action, now, cancellationToken);
-                escalated++;
-                publishedEscalation = incident;
-            }
-            else if (awaitingAcknowledge && sinceCreated < acknowledgeLimit && sinceCreated >= acknowledgeLimit * warningFraction &&
-                     await WarnAsync(incident, AcknowledgeWarningType,
-                         $"Sự cố '{incident.Title}' sắp quá hạn tiếp nhận ({priority}).", now, cancellationToken))
-            {
-                warned++;
-            }
-            else if (sinceCreated < resolveLimit && sinceCreated >= resolveLimit * warningFraction &&
-                     await WarnAsync(incident, ResolveWarningType,
-                         $"Sự cố '{incident.Title}' sắp quá hạn giải quyết ({priority}).", now, cancellationToken))
-            {
-                warned++;
-            }
-
-            if (tx is not null) await tx.CommitAsync(cancellationToken);
             if (publishedEscalation is not null)
             {
                 await PublishAsync(publishedEscalation, cancellationToken);

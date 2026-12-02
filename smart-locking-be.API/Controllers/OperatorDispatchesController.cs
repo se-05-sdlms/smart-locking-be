@@ -68,22 +68,22 @@ public sealed class OperatorDispatchesController(IIncidentService incidentServic
     [Authorize(Roles = "LockerOperator")]
     public async Task<IActionResult> UpdateEta(
         Guid id,
-        [FromBody] UpdateLockerDispatchEtaRequest? request,
+        [FromBody] DepartLockerDispatchRequest? request,
         CancellationToken cancellationToken = default)
     {
         var (userId, role) = User.GetRequiredIdentity();
-        return Ok(await incidentService.UpdateDispatchEtaAsync(userId, role, id, request ?? new UpdateLockerDispatchEtaRequest(), cancellationToken));
+        return Ok(await incidentService.UpdateDispatchEtaAsync(userId, role, id, request ?? new DepartLockerDispatchRequest(), cancellationToken));
     }
 
     [HttpPost("{id:guid}/arrive")]
     [Authorize(Roles = "LockerOperator")]
     public async Task<IActionResult> Arrive(
         Guid id,
-        [FromBody] ArriveLockerDispatchRequest? request,
+        [FromBody] RequestSiteVisitRequest? request,
         CancellationToken cancellationToken = default)
     {
         var (userId, role) = User.GetRequiredIdentity();
-        return Ok(await incidentService.ArriveDispatchAsync(userId, role, id, request ?? new ArriveLockerDispatchRequest(), cancellationToken));
+        return Ok(await incidentService.ArriveDispatchAsync(userId, role, id, request ?? new RequestSiteVisitRequest(), cancellationToken));
     }
 
     [HttpPost("{id:guid}/complete")]

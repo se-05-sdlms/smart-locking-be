@@ -25,25 +25,14 @@ public sealed class EmergencyUnlockService(
         LockerCompartment compartment = await dbContext.LockerCompartments.SingleOrDefaultAsync(
             item => item.Id == request.CompartmentId && item.LockerId == request.LockerId,
             cancellationToken) ?? throw new NotFoundException(LockerErrorCodes.InvalidCompartment, "Locker compartment not found.");
-        if (request.IncidentId.HasValue && !await dbContext.Incidents.AsNoTracking().AnyAsync(incident =>
-            incident.Id == request.IncidentId &&
-            incident.LockerId == request.LockerId &&
-            incident.LockerCompartmentId == request.CompartmentId,
-            cancellationToken))
-        {
-            throw new BadRequestException(IncidentErrorCodes.InvalidLink, "Incident does not match the locker or compartment being opened.");
-        }
 
         await using var lockerTx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
             ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
             : null;
         // Fail fast on overlapping commands for the same compartment before waiting on the parent Locker lock.
         await EmergencyUnlockLock.TryAcquireCommandSlotAsync(dbContext, compartment.Id, cancellationToken);
-        if (dbContext.Database.IsRelational())
-        {
-            await LockerAvailability.LockScopeAsync(dbContext, request.LockerId, cancellationToken);
-        }
-        await using var unlockTransaction = await EmergencyUnlockLock.AcquireAsync(dbContext, compartment.Id, cancellationToken);
+        await LockerAvailability.LockScopeAsync(dbContext, request.LockerId, cancellationToken);
+        await EmergencyUnlockLock.AcquireAsync(dbContext, compartment.Id, cancellationToken);
 
         await EnsureAccessAsync(userId, role, request.LockerId, cancellationToken);
         Incident? linked = null;
@@ -166,7 +155,6 @@ public sealed class EmergencyUnlockService(
             OccurredAt = now
         });
         await dbContext.SaveChangesAsync(cancellationToken);
-        if (unlockTransaction is not null) await unlockTransaction.CommitAsync(cancellationToken);
         if (lockerTx is not null) await lockerTx.CommitAsync(cancellationToken);
         return new EmergencyUnlockResponse(entity.Id, entity.Result, compartment.Code, entity.RequestedAt);
     }

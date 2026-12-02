@@ -22,12 +22,10 @@ internal static class EmergencyUnlockLock
         }
     }
 
-    public static async Task<IDbContextTransaction?> AcquireAsync(
+    public static async Task AcquireAsync(
         ApplicationDbContext db, Guid compartmentId, CancellationToken ct)
     {
-        if (!db.Database.IsRelational()) return null;
-        var transaction = db.Database.CurrentTransaction is null
-            ? await db.Database.BeginTransactionAsync(ct) : null;
+        if (!db.Database.IsRelational()) return;
         try
         {
             // Reject overlapping commands immediately rather than queueing another OPEN
@@ -36,17 +34,10 @@ internal static class EmergencyUnlockLock
             // so an allocator holding the parent Locker lock cannot form a lock cycle.
             await db.Database.ExecuteSqlInterpolatedAsync(
                 $"SELECT 1 FROM \"LockerCompartment\" WHERE \"Id\" = {compartmentId} FOR NO KEY UPDATE NOWAIT", ct);
-            return transaction;
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.LockNotAvailable)
         {
-            if (transaction is not null) await transaction.DisposeAsync();
             throw new ConflictException(LockerErrorCodes.UnlockInProgress, "An unlock command for this compartment is already in progress.");
-        }
-        catch
-        {
-            if (transaction is not null) await transaction.DisposeAsync();
-            throw;
         }
     }
 }

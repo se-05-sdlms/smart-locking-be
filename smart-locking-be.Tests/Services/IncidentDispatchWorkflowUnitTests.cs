@@ -25,16 +25,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task OnlineCannotOpenCompartment_StartsSubmitted_AdminAssignsDispatchSeparatelyAndOutcomesAreIndependent()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, op2, locker, comp1, comp2, res1, res2, res3) = SeedScenario(db, clock.GetUtcNow());
-
-        var service = new IncidentService(
-            db,
-            clock,
-            new Sha256TokenHashService(),
-            null,
-            Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, op2, locker, comp1, comp2, res1, res2, res3)) = CreateHarness();
+        await using var _ = db;
 
         // Online locker CannotOpenCompartment must start as Submitted (remote first, not auto-queued).
         var inc1 = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
@@ -113,7 +105,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
 
         // Cannot jump Queued -> OnSite directly.
         await Assert.ThrowsAsync<ConflictException>(() =>
-            service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), assignedDispatch.Id, new ArriveLockerDispatchRequest()));
+            service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), assignedDispatch.Id, new RequestSiteVisitRequest()));
 
         // Operator departs without ETA and with internal notes -> ETA stays null and internal notes do not leak to resident
         clock.Advance(TimeSpan.FromMinutes(3));
@@ -161,7 +153,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             op1.Id,
             nameof(UserRole.LockerOperator),
             assignedDispatch.Id,
-            new ArriveLockerDispatchRequest("Đã tới tủ."));
+            new RequestSiteVisitRequest("Đã tới tủ."));
         Assert.Equal(LockerDispatchStatus.OnSite, arrived.Status);
         var inc2BeforeAck = await db.Incidents.AsNoTracking().SingleAsync(i => i.Id == inc2.Id);
         Assert.Equal(IncidentStatus.Open, inc2BeforeAck.Status);
@@ -327,11 +319,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task EmergencyUnlockFailure_AutoQueuesSiteVisitAndAssignAndGuestLookupWork()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, op2, locker, comp1, _, res1, _, _) = SeedScenario(db, BaseNow);
-
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, op2, locker, comp1, _, res1, _, _)) = CreateHarness();
+        await using var _ = db;
         var created = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
             "Retrieval",
             "Không mở được khi nhận hàng",
@@ -384,10 +373,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task LateJoinAtOnSite_KeepsDispatchSyncedOnSiteAfterResolved_AndTwoMaintenanceKeepWaitingMaintenance()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, _, locker, comp1, comp2, res1, res2, _) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, _, locker, comp1, comp2, res1, res2, _)) = CreateHarness();
+        await using var _ = db;
         var maintenance = new MaintenanceService(db, clock);
 
         var inc1 = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
@@ -396,7 +383,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
         await service.AssignDispatchAsync(admin.Id, inc1Accepted.ActiveDispatch!.Id, new AssignLockerDispatchRequest(op1.Id));
         await service.DepartDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), inc1Accepted.ActiveDispatch.Id, new DepartLockerDispatchRequest(10));
-        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), inc1Accepted.ActiveDispatch.Id, new ArriveLockerDispatchRequest());
+        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), inc1Accepted.ActiveDispatch.Id, new RequestSiteVisitRequest());
 
         // Late-joining ticket when dispatch is already OnSite stays Open without DispatchSyncedOnSite until operator acknowledges
         var inc2 = await service.CreateResidentIncidentAsync(res2.Id, new CreateIncidentRequest(
@@ -441,7 +428,23 @@ public sealed class IncidentDispatchWorkflowUnitTests
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
             .Options);
 
-    private static (User admin, User op1, User op2, Locker locker, LockerCompartment comp1, LockerCompartment comp2, User res1, User res2, User res3)
+    private static (ApplicationDbContext Db, MutableTimeProvider Clock, IncidentService Service,
+        (User Admin, User Op1, User Op2, Locker Locker, LockerCompartment Comp1, LockerCompartment Comp2, User Res1, User Res2, User Res3) Scenario)
+        CreateHarness(DateTimeOffset? initial = null, IncidentSlaOptions? sla = null)
+    {
+        var db = CreateDbContext();
+        var clock = new MutableTimeProvider(initial ?? BaseNow);
+        var scenario = SeedScenario(db, clock.GetUtcNow());
+        var service = new IncidentService(
+            db,
+            clock,
+            new Sha256TokenHashService(),
+            null,
+            Options.Create(sla ?? new IncidentSlaOptions()));
+        return (db, clock, service, scenario);
+    }
+
+    internal static (User admin, User op1, User op2, Locker locker, LockerCompartment comp1, LockerCompartment comp2, User res1, User res2, User res3)
         SeedScenario(ApplicationDbContext db, DateTimeOffset now)
     {
         User MakeUser(UserRole role, string phone, string name)
@@ -523,16 +526,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task ResidentIncidentListAndDetail_MatchDepartedAtAndArrivedAtForLateJoiningTicket()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, _, locker, comp1, comp2, res1, res2, _) = SeedScenario(db, clock.GetUtcNow());
-
-        var service = new IncidentService(
-            db,
-            clock,
-            new Sha256TokenHashService(),
-            null,
-            Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, _, locker, comp1, comp2, res1, res2, _)) = CreateHarness();
+        await using var _ = db;
 
         var first = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
             "Compartment",
@@ -561,7 +556,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             op1.Id,
             nameof(UserRole.LockerOperator),
             dispatchId,
-            new ArriveLockerDispatchRequest("Đã tới tủ"));
+            new RequestSiteVisitRequest("Đã tới tủ"));
 
         clock.Advance(TimeSpan.FromMinutes(5));
         DateTimeOffset joinAt = clock.GetUtcNow();
@@ -806,10 +801,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task UpdateDispatchEta_ValidatesPermissionsAndRange_UpdatesAllOpenTicketsPreservesDepartedAtAndDeduplicatesNotifications()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, op2, locker, comp1, comp2, res1, res2, res3) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, op2, locker, comp1, comp2, res1, res2, res3)) = CreateHarness();
+        await using var _ = db;
 
         var inc1 = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
             "Locker", "Tủ lỗi nguồn", "Mất nguồn toàn tủ.", LockerId: locker.Id, Category: "LockerMalfunction"));
@@ -837,7 +830,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
 
         // Cannot update ETA while Queued
         await Assert.ThrowsAsync<ConflictException>(() =>
-            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new UpdateLockerDispatchEtaRequest(15)));
+            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new DepartLockerDispatchRequest(15)));
 
         // Depart with 10 min ETA
         clock.Advance(TimeSpan.FromMinutes(2));
@@ -878,15 +871,15 @@ public sealed class IncidentDispatchWorkflowUnitTests
 
         // Role, scope, assignee, and range validation
         await Assert.ThrowsAsync<ForbiddenException>(() =>
-            service.UpdateDispatchEtaAsync(admin.Id, nameof(UserRole.Administrator), dispatchId, new UpdateLockerDispatchEtaRequest(20)));
+            service.UpdateDispatchEtaAsync(admin.Id, nameof(UserRole.Administrator), dispatchId, new DepartLockerDispatchRequest(20)));
         await Assert.ThrowsAsync<NotFoundException>(() =>
-            service.UpdateDispatchEtaAsync(op2.Id, nameof(UserRole.LockerOperator), dispatchId, new UpdateLockerDispatchEtaRequest(20)));
+            service.UpdateDispatchEtaAsync(op2.Id, nameof(UserRole.LockerOperator), dispatchId, new DepartLockerDispatchRequest(20)));
         await Assert.ThrowsAsync<ForbiddenException>(() =>
-            service.UpdateDispatchEtaAsync(op3.Id, nameof(UserRole.LockerOperator), dispatchId, new UpdateLockerDispatchEtaRequest(20)));
+            service.UpdateDispatchEtaAsync(op3.Id, nameof(UserRole.LockerOperator), dispatchId, new DepartLockerDispatchRequest(20)));
         await Assert.ThrowsAsync<BadRequestException>(() =>
-            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new UpdateLockerDispatchEtaRequest(0)));
+            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new DepartLockerDispatchRequest(0)));
         await Assert.ThrowsAsync<BadRequestException>(() =>
-            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new UpdateLockerDispatchEtaRequest(241)));
+            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new DepartLockerDispatchRequest(241)));
 
         // Update ETA to 30 minutes with internal note -> server computes EstimatedArrivalAt without leaking internal note
         clock.Advance(TimeSpan.FromMinutes(4));
@@ -895,7 +888,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             op1.Id,
             nameof(UserRole.LockerOperator),
             dispatchId,
-            new UpdateLockerDispatchEtaRequest(30, "Ghi chú nội bộ: kẹt xe ngã tư"));
+            new DepartLockerDispatchRequest(30, "Ghi chú nội bộ: kẹt xe ngã tư"));
 
         Assert.Equal(departedAt, updatedQueue.DepartedAt);
         Assert.Equal(30, updatedQueue.EstimatedMinutes);
@@ -926,7 +919,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             op1.Id,
             nameof(UserRole.LockerOperator),
             dispatchId,
-            new UpdateLockerDispatchEtaRequest(30));
+            new DepartLockerDispatchRequest(30));
         Assert.Equal(versionBefore, duplicateResult.Version);
         Assert.Equal(notifCountBefore, await db.Notifications.CountAsync(n => n.Type == "IncidentDispatchEtaUpdated"));
         Assert.Equal(etaActionCountBefore, await db.IncidentActions.CountAsync(a => a.ActionType == "DispatchEtaUpdated"));
@@ -937,19 +930,19 @@ public sealed class IncidentDispatchWorkflowUnitTests
             op1.Id,
             nameof(UserRole.LockerOperator),
             dispatchId,
-            new UpdateLockerDispatchEtaRequest(null));
+            new DepartLockerDispatchRequest(null));
         Assert.Null(cleared.EstimatedMinutes);
         Assert.Null(cleared.EstimatedArrivalAt);
         int notifAfterClear = await db.Notifications.CountAsync(n => n.Type == "IncidentDispatchEtaUpdated");
         Assert.True(notifAfterClear > notifCountBefore);
 
-        await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new UpdateLockerDispatchEtaRequest(null));
+        await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new DepartLockerDispatchRequest(null));
         Assert.Equal(notifAfterClear, await db.Notifications.CountAsync(n => n.Type == "IncidentDispatchEtaUpdated"));
 
         // Arrival closes ETA-update window
-        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new ArriveLockerDispatchRequest());
+        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new RequestSiteVisitRequest());
         await Assert.ThrowsAsync<ConflictException>(() =>
-            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new UpdateLockerDispatchEtaRequest(15)));
+            service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new DepartLockerDispatchRequest(15)));
     }
 
     [Fact]
@@ -1050,7 +1043,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             service.StartSiteVisitAsync(op3.Id, nameof(UserRole.LockerOperator), inc1.Id, new DepartLockerDispatchRequest(30)));
 
         // Finish this dispatch cleanly and test Queued dispatch assigned to op1 cannot be overridden by op3, while unassigned Queued dispatch can be claimed by op3
-        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), started.ActiveDispatch.Id, new ArriveLockerDispatchRequest());
+        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), started.ActiveDispatch.Id, new RequestSiteVisitRequest());
         await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), inc1.Id, new UpdateIncidentStatusRequest(IncidentStatus.Resolved, ResolutionSummary: "Xong 1"));
         await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), inc2.Id, new UpdateIncidentStatusRequest(IncidentStatus.Resolved, ResolutionSummary: "Xong 2"));
 
@@ -1069,10 +1062,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task UpdateDispatchEta_IdempotencyKeyDeduplicatesRetryAfterClockAdvanceAndOtherUpdates_WhileNewKeySameMinutesUpdates()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (_, op1, _, locker, _, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (_, op1, _, locker, _, _, res1, _, _)) = CreateHarness();
+        await using var _ = db;
 
         var inc = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
             "Locker", "Tủ lỗi nguồn", "Mất nguồn", LockerId: locker.Id, Category: "LockerMalfunction"));
@@ -1086,7 +1077,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         clock.Advance(TimeSpan.FromMinutes(2));
         DateTimeOffset t1 = clock.GetUtcNow();
         var u1 = await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId,
-            new UpdateLockerDispatchEtaRequest(30, IdempotencyKey: "eta-k1"));
+            new DepartLockerDispatchRequest(30, IdempotencyKey: "eta-k1"));
         Assert.Equal(t1.AddMinutes(30), u1.EstimatedArrivalAt);
         int etaActionsAfter1 = await db.IncidentActions.CountAsync(a => a.IncidentId == inc.Id && a.ActionType == "DispatchEtaUpdated");
         int etaNotifsAfter1 = await db.Notifications.CountAsync(n => n.IncidentId == inc.Id && n.Type == "IncidentDispatchEtaUpdated");
@@ -1096,7 +1087,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         // 2. Retry same key1 after >= 60 seconds (e.g. 90s lost-response retry) -> MUST NOT shift ETA or add action/notify
         clock.Advance(TimeSpan.FromSeconds(90));
         var retry1 = await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId,
-            new UpdateLockerDispatchEtaRequest(30, IdempotencyKey: "eta-k1"));
+            new DepartLockerDispatchRequest(30, IdempotencyKey: "eta-k1"));
         Assert.Equal(t1.AddMinutes(30), retry1.EstimatedArrivalAt);
         Assert.Equal(etaActionsAfter1, await db.IncidentActions.CountAsync(a => a.IncidentId == inc.Id && a.ActionType == "DispatchEtaUpdated"));
         Assert.Equal(etaNotifsAfter1, await db.Notifications.CountAsync(n => n.IncidentId == inc.Id && n.Type == "IncidentDispatchEtaUpdated"));
@@ -1105,7 +1096,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         clock.Advance(TimeSpan.FromMinutes(2));
         DateTimeOffset t2 = clock.GetUtcNow();
         var u2 = await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId,
-            new UpdateLockerDispatchEtaRequest(45, IdempotencyKey: "eta-k2"));
+            new DepartLockerDispatchRequest(45, IdempotencyKey: "eta-k2"));
         Assert.Equal(t2.AddMinutes(45), u2.EstimatedArrivalAt);
         Assert.Equal(2, await db.IncidentActions.CountAsync(a => a.IncidentId == inc.Id && a.ActionType == "DispatchEtaUpdated"));
         Assert.Equal(4, await db.Notifications.CountAsync(n => n.IncidentId == inc.Id && n.Type == "IncidentDispatchEtaUpdated"));
@@ -1113,7 +1104,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         // 4. Stale replay of key1 AFTER key2 -> MUST STILL be ignored
         clock.Advance(TimeSpan.FromMinutes(1));
         var staleRetry1 = await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId,
-            new UpdateLockerDispatchEtaRequest(30, IdempotencyKey: "eta-k1"));
+            new DepartLockerDispatchRequest(30, IdempotencyKey: "eta-k1"));
         Assert.Equal(t2.AddMinutes(45), staleRetry1.EstimatedArrivalAt);
         Assert.Equal(45, staleRetry1.EstimatedMinutes);
         Assert.Equal(2, await db.IncidentActions.CountAsync(a => a.IncidentId == inc.Id && a.ActionType == "DispatchEtaUpdated"));
@@ -1123,7 +1114,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         clock.Advance(TimeSpan.FromMinutes(5));
         DateTimeOffset t3 = clock.GetUtcNow();
         var u3 = await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId,
-            new UpdateLockerDispatchEtaRequest(45, IdempotencyKey: "eta-k3"));
+            new DepartLockerDispatchRequest(45, IdempotencyKey: "eta-k3"));
         Assert.Equal(t3.AddMinutes(45), u3.EstimatedArrivalAt);
         Assert.Equal(3, await db.IncidentActions.CountAsync(a => a.IncidentId == inc.Id && a.ActionType == "DispatchEtaUpdated"));
         Assert.Equal(6, await db.Notifications.CountAsync(n => n.IncidentId == inc.Id && n.Type == "IncidentDispatchEtaUpdated"));
@@ -1261,7 +1252,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         Assert.Contains("Nhân viên Hùng", adminEnRoute.NextActionLabel);
 
         // 7. OnSite NextActionLabel for assignee vs other viewer + Open sibling remains Open after Arrive and does not block Complete
-        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), sharedDispatchId, new ArriveLockerDispatchRequest());
+        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), sharedDispatchId, new RequestSiteVisitRequest());
         var siblingOpenAfterArrive = await db.Incidents.AsNoTracking().SingleAsync(i => i.Id == incOpenAuto.Id);
         Assert.Equal(IncidentStatus.Open, siblingOpenAfterArrive.Status);
         Assert.Null(siblingOpenAfterArrive.AcknowledgedAt);
@@ -1294,10 +1285,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task EtaCalculation_UsesPostLockClockAfterLockDelay_WhileReplayPreservesOriginalEtaAndDoesNotNotify()
     {
-        await using var db = CreateDbContext();
-        var clock = new LockDelayTimeProvider(BaseNow);
-        var (_, op1, _, locker, comp1, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (_, op1, _, locker, comp1, _, res1, _, _)) = CreateHarness();
+        await using var _ = db;
 
         var inc = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
             "Compartment", "Ngăn C01 kẹt", "Không mở", LockerId: locker.Id, LockerCompartmentId: comp1.Id, Category: "CannotOpenCompartment"));
@@ -1319,7 +1308,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         clock.AdvanceOnNthCall(nthCall: 2, delta: TimeSpan.FromMinutes(12));
         DateTimeOffset preLockEta = clock.GetUtcNow();
         var updated = await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), started.ActiveDispatch.Id,
-            new UpdateLockerDispatchEtaRequest(25, IdempotencyKey: "k-lock-delay-eta"));
+            new DepartLockerDispatchRequest(25, IdempotencyKey: "k-lock-delay-eta"));
 
         DateTimeOffset postLockEta = preLockEta.AddMinutes(12);
         Assert.Equal(postLockEta.AddMinutes(25), updated.EstimatedArrivalAt);
@@ -1330,7 +1319,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         clock.ResetCallCounter();
         clock.Advance(TimeSpan.FromMinutes(30));
         var replayed = await service.UpdateDispatchEtaAsync(op1.Id, nameof(UserRole.LockerOperator), started.ActiveDispatch.Id,
-            new UpdateLockerDispatchEtaRequest(25, IdempotencyKey: "k-lock-delay-eta"));
+            new DepartLockerDispatchRequest(25, IdempotencyKey: "k-lock-delay-eta"));
 
         Assert.Equal(postLockEta.AddMinutes(25), replayed.EstimatedArrivalAt);
         Assert.Equal(actionsBefore, await db.IncidentActions.CountAsync(a => a.IncidentId == inc.Id && a.ActionType == "DispatchEtaUpdated"));
@@ -1340,10 +1329,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task DepartDispatch_RejectsOpenOnlyDispatchZeroSideEffects_WhileLateOpenResidentAndGuestSyncOnceUponAcknowledge()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, _, locker, comp1, _, res1, res2, res3) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, _, locker, comp1, _, res1, res2, res3)) = CreateHarness();
+        await using var _ = db;
 
         // 1. Queued dispatch containing only an unacknowledged Open LockerMalfunction ticket cannot depart
         var incOpenOnly = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
@@ -1421,7 +1408,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         Assert.Contains(guestAfterAccept.Timeline, t => t.ActionType == "DispatchSyncedEnRoute");
 
         // 5. Same separation holds when a new report arrives while operator is already OnSite
-        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), queuedDispatchId, new ArriveLockerDispatchRequest());
+        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), queuedDispatchId, new RequestSiteVisitRequest());
         var lateResOnSite = await service.CreateResidentIncidentAsync(res3.Id, new CreateIncidentRequest(
             "Locker", "Tủ treo app", "Không phản hồi", LockerId: locker.Id, Category: "LockerMalfunction"));
         Assert.Equal(IncidentStatus.Open, lateResOnSite.Status);
@@ -1440,10 +1427,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task AutoCompleteOnResolveOrEscalateWhileEnRoute_DetachesOpenSibling_SoLaterAcceptDoesNotInheritStaleEta()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (_, op1, _, locker, comp1, _, res1, res2, _) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (_, op1, _, locker, comp1, _, res1, res2, _)) = CreateHarness();
+        await using var _ = db;
 
         // A is Investigating and departs EnRoute with 15m ETA
         var incA = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
@@ -1552,10 +1537,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task ReopenedTicket_IsolatesNewDispatchDepartAndArriveMilestonesFromPriorTripActions_WhilePreservingHistory()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, _, locker, comp1, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, _, locker, comp1, _, res1, _, _)) = CreateHarness();
+        await using var _ = db;
 
         // Trip #1: EnRoute at t1, OnSite at t2, Escalated at t2+1 -> trip #1 completes
         var inc = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
@@ -1567,7 +1550,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             new DepartLockerDispatchRequest(10, IdempotencyKey: "trip1-go"));
         clock.Advance(TimeSpan.FromMinutes(10));
         DateTimeOffset t2Arrive = clock.GetUtcNow();
-        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), trip1Started.ActiveDispatch!.Id, new ArriveLockerDispatchRequest());
+        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), trip1Started.ActiveDispatch!.Id, new RequestSiteVisitRequest());
         clock.Advance(TimeSpan.FromMinutes(2));
         await service.UpdateStatusAsync(op1.Id, nameof(UserRole.LockerOperator), inc.Id,
             new UpdateIncidentStatusRequest(IncidentStatus.Escalated, Notes: "Chuyển Admin"));
@@ -1598,7 +1581,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
         // Arrive trip #2 at t4 -> Resident ArrivedAt uses t4, NOT stale t2Arrive, while preserving trip #1 history
         clock.Advance(TimeSpan.FromMinutes(15));
         DateTimeOffset t4Arrive = clock.GetUtcNow();
-        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), queued2.ActiveDispatch!.Id, new ArriveLockerDispatchRequest());
+        await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), queued2.ActiveDispatch!.Id, new RequestSiteVisitRequest());
         var resOnSite2 = await service.GetIncidentAsync(res1.Id, nameof(UserRole.Resident), inc.Id);
         Assert.Equal(LockerDispatchStatus.OnSite, resOnSite2.ActiveDispatch!.Status);
         Assert.Equal(t3Depart, resOnSite2.ActiveDispatch.DepartedAt);
@@ -1653,7 +1636,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
 
             clock.Advance(TimeSpan.FromMinutes(15));
             DateTimeOffset t1Arrive = clock.GetUtcNow();
-            await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new ArriveLockerDispatchRequest());
+            await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), dispatchId, new RequestSiteVisitRequest());
 
             // Closing maintB1 while maintB2 is still Open must keep incB WaitingMaintenance with zero sync
             clock.Advance(TimeSpan.FromMinutes(5));
@@ -1785,7 +1768,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
             clock.Advance(TimeSpan.FromMinutes(5));
             DateTimeOffset trip1Arrive = clock.GetUtcNow();
             await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), started1.ActiveDispatch!.Id,
-                new ArriveLockerDispatchRequest());
+                new RequestSiteVisitRequest());
 
             clock.Advance(TimeSpan.FromMinutes(3));
             var maintB = await maintenanceService.CreateAsync(op1.Id, nameof(UserRole.LockerOperator),
@@ -1801,7 +1784,7 @@ public sealed class IncidentDispatchWorkflowUnitTests
                 new DepartLockerDispatchRequest(10, IdempotencyKey: "k-r6-trip2"));
             clock.Advance(TimeSpan.FromMinutes(8));
             await service.ArriveDispatchAsync(op1.Id, nameof(UserRole.LockerOperator), started2.ActiveDispatch!.Id,
-                new ArriveLockerDispatchRequest());
+                new RequestSiteVisitRequest());
 
             // Close B maintenance with internal secret summary & cancel G maintenance with internal note while Trip #2 is OnSite
             clock.Advance(TimeSpan.FromMinutes(12));
@@ -1876,10 +1859,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task EscalatedIncident_AllowsAdminAddNoteInAllowedActionsAndService_WhileBlockingOperator_AndClearsActionsWhenResolved()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, _, locker, comp1, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, _, locker, comp1, _, res1, _, _)) = CreateHarness();
+        await using var _ = db;
 
         var created = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
             "Parcel", "Giao nhầm kiện", "Cần đối soát log mở tủ.", LockerId: locker.Id, LockerCompartmentId: comp1.Id, Category: "ParcelIssue"));
@@ -1921,10 +1902,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
     [Fact]
     public async Task GetOperationalIncidents_IncludeResolvedFalseExcludesResolved_WhileDefaultAndExplicitResolvedKeepCompatibility()
     {
-        await using var db = CreateDbContext();
-        var clock = new MutableTimeProvider(BaseNow);
-        var (admin, op1, _, locker, comp1, _, res1, _, _) = SeedScenario(db, clock.GetUtcNow());
-        var service = new IncidentService(db, clock, new Sha256TokenHashService(), null, Options.Create(new IncidentSlaOptions()));
+        var (db, clock, service, (admin, op1, _, locker, comp1, _, res1, _, _)) = CreateHarness();
+        await using var _ = db;
 
         var incOpen = await service.CreateResidentIncidentAsync(res1.Id, new CreateIncidentRequest(
             "Other", "Mới", "Chưa nhận", LockerId: locker.Id, Category: "Other"));
@@ -2121,93 +2100,6 @@ public sealed class IncidentDispatchWorkflowUnitTests
         await Assert.ThrowsAsync<ConflictException>(() => service.UpdateStatusAsync(op2.Id, opRole, incident.Id, staleClaim));
     }
 
-    [Fact]
-    public async Task PostgreSqlConcurrentAdminAndOperatorAcceptance_RecordsOneTransition()
-    {
-        string? connection = Environment.GetEnvironmentVariable("BOXORA_TEST_PG_CONNECTION");
-        if (string.IsNullOrWhiteSpace(connection))
-        {
-            return;
-        }
-
-        var dbOptions = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options;
-        await using var setup = new ApplicationDbContext(dbOptions);
-        await setup.Database.MigrateAsync();
-        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
-        var (admin, op, _, locker, _, _, resident, _, _) = SeedScenario(setup, clock.GetUtcNow());
-        var settings = Options.Create(new IncidentSlaOptions());
-        var setupService = new IncidentService(setup, clock, new Sha256TokenHashService(), null, settings);
-        const string opRole = nameof(UserRole.LockerOperator);
-        var incident = await setupService.CreateResidentIncidentAsync(resident.Id,
-            new CreateIncidentRequest("Other", "SLA race", "Acknowledge race", LockerId: locker.Id, Category: "Other"));
-        clock.Advance(TimeSpan.FromHours(9));
-        var assigned = await setupService.AssignOperatorAsync(admin.Id, incident.Id, new AssignIncidentOperatorRequest(op.Id));
-        Assert.Equal(1, (await new IncidentSlaService(setup, settings, clock).RunAsync()).Escalated);
-        var detail = await setupService.GetIncidentAsync(op.Id, opRole, incident.Id);
-        Assert.NotNull(detail.SlaEscalationId);
-        Assert.True(detail.EscalatedAt > assigned.UpdatedAt);
-        var queue = await setupService.GetOperationalIncidentsAsync(op.Id, opRole, status: null, awaitingAcknowledgement: true);
-        Assert.Equal(incident.Id, Assert.Single(queue).Id);
-        Assert.Equal(1, (await setupService.GetOperationalSummaryAsync(op.Id, opRole)).AwaitingAcknowledgement);
-        clock.Advance(TimeSpan.FromMinutes(1));
-
-        await using var adminDb = new ApplicationDbContext(dbOptions);
-        await using var opDb = new ApplicationDbContext(dbOptions);
-        var adminService = new IncidentService(adminDb, clock, new Sha256TokenHashService(), null, settings);
-        var opService = new IncidentService(opDb, clock, new Sha256TokenHashService(), null, settings);
-        var opClaim = new UpdateIncidentStatusRequest(IncidentStatus.Investigating, ExpectedSlaEscalationId: detail.SlaEscalationId);
-        var adminClaim = adminService.UpdateStatusAsync(admin.Id, nameof(UserRole.Administrator), incident.Id,
-            new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
-        var opResult = Record.ExceptionAsync(() => opService.UpdateStatusAsync(op.Id, opRole, incident.Id, opClaim));
-        await Task.WhenAll(adminClaim, opResult);
-        Assert.Equal(IncidentStatus.Investigating, (await adminClaim).Status);
-        Exception? rejected = await opResult;
-        if (rejected is not null)
-        {
-            Assert.IsType<ConflictException>(rejected);
-        }
-
-        var action = await setup.IncidentActions.AsNoTracking().SingleAsync(a => a.IncidentId == incident.Id &&
-            a.FromStatus == IncidentStatus.Escalated && a.ToStatus == IncidentStatus.Investigating);
-        Assert.Equal(rejected is null ? op.Id : admin.Id, action.ActionByUserId);
-        Assert.Equal(IncidentStatus.Investigating, (await setupService.GetIncidentAsync(op.Id, opRole, incident.Id)).Status);
-    }
-
-    private sealed class LockDelayTimeProvider(DateTimeOffset initial) : TimeProvider
-    {
-        private DateTimeOffset _now = initial;
-        private int _calls;
-        private int? _advanceAtCall;
-        private TimeSpan _pendingDelta;
-
-        public void ResetCallCounter()
-        {
-            _calls = 0;
-            _advanceAtCall = null;
-            _pendingDelta = TimeSpan.Zero;
-        }
-
-        public void AdvanceOnNthCall(int nthCall, TimeSpan delta)
-        {
-            _calls = 0;
-            _advanceAtCall = nthCall;
-            _pendingDelta = delta;
-        }
-
-        public void Advance(TimeSpan delta) => _now = _now.Add(delta);
-
-        public override DateTimeOffset GetUtcNow()
-        {
-            _calls++;
-            if (_advanceAtCall.HasValue && _calls == _advanceAtCall.Value)
-            {
-                _now = _now.Add(_pendingDelta);
-                _advanceAtCall = null;
-            }
-            return _now;
-        }
-    }
-
     private sealed class RecordingRealtimeNotifier : IOperationsRealtimeNotifier
     {
         public List<RealtimeEvent> Events { get; } = [];
@@ -2230,10 +2122,38 @@ public sealed class IncidentDispatchWorkflowUnitTests
         public Guid EnqueueParcelPickupReminder(Guid residentUserId, Guid deliveryRequestId, Guid parcelId, string lockerCode, int daysUntilTransfer, bool isOverdue) => Guid.NewGuid();
     }
 
-    private sealed class MutableTimeProvider(DateTimeOffset initial) : TimeProvider
+    internal sealed class MutableTimeProvider(DateTimeOffset initial) : TimeProvider
     {
         private DateTimeOffset _now = initial;
-        public override DateTimeOffset GetUtcNow() => _now;
+        private int _calls;
+        private int? _advanceAtCall;
+        private TimeSpan _pendingDelta;
+
+        public void ResetCallCounter()
+        {
+            _calls = 0;
+            _advanceAtCall = null;
+            _pendingDelta = TimeSpan.Zero;
+        }
+
+        public void AdvanceOnNthCall(int nthCall, TimeSpan delta)
+        {
+            _calls = 0;
+            _advanceAtCall = nthCall;
+            _pendingDelta = delta;
+        }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            _calls++;
+            if (_advanceAtCall.HasValue && _calls == _advanceAtCall.Value)
+            {
+                _now = _now.Add(_pendingDelta);
+                _advanceAtCall = null;
+            }
+            return _now;
+        }
+
         public void Advance(TimeSpan delta) => _now = _now.Add(delta);
     }
 

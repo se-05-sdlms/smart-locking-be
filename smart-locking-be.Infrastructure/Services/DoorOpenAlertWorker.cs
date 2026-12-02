@@ -56,47 +56,28 @@ public sealed class DoorOpenAlertWorker(
             await using var tx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
                 ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
                 : null;
-            if (dbContext.Database.IsRelational())
-            {
-                await LockerAvailability.LockScopeAsync(dbContext, candidate.LockerId, cancellationToken);
-            }
+            await LockerAvailability.LockScopeAsync(dbContext, candidate.LockerId, cancellationToken);
 
             LockerCompartment? compartment = await dbContext.LockerCompartments
                 .AsNoTracking()
                 .Include(item => item.Locker)
                 .SingleOrDefaultAsync(item => item.Id == candidate.Id, cancellationToken);
-            if (compartment is null || compartment.DoorStatus != DoorStatus.Open)
-            {
-                if (tx is not null) await tx.CommitAsync(cancellationToken);
-                continue;
-            }
+            if (compartment is null || compartment.DoorStatus != DoorStatus.Open) continue;
 
             LockerEvent? opened = await dbContext.LockerEvents.AsNoTracking()
                 .Where(item => item.LockerCompartmentId == compartment.Id && item.EventType == LockerEventType.DoorChanged)
                 .OrderByDescending(item => item.OccurredAt)
                 .FirstOrDefaultAsync(cancellationToken);
-            if (opened is not null && opened.NewValue != nameof(DoorStatus.Open))
-            {
-                if (tx is not null) await tx.CommitAsync(cancellationToken);
-                continue;
-            }
+            if (opened is not null && opened.NewValue != nameof(DoorStatus.Open)) continue;
             DateTimeOffset openedAt = opened?.OccurredAt ?? compartment.DoorStatusObservedAt ?? compartment.UpdatedAt;
             DateTimeOffset receivedAt = opened?.ReceivedAt ?? openedAt;
             DateTimeOffset alertSince = opened?.ReceivedAt ?? DateTimeOffset.MinValue;
-            if (openedAt > now - timeout)
-            {
-                if (tx is not null) await tx.CommitAsync(cancellationToken);
-                continue;
-            }
+            if (openedAt > now - timeout) continue;
 
             bool alerted = await dbContext.Incidents.AsNoTracking().AnyAsync(item =>
                 item.LockerCompartmentId == compartment.Id && item.Type == "DoorOpenTooLong" &&
                 (item.Status != IncidentStatus.Resolved || item.CreatedAt >= alertSince), cancellationToken);
-            if (alerted)
-            {
-                if (tx is not null) await tx.CommitAsync(cancellationToken);
-                continue;
-            }
+            if (alerted) continue;
 
             LockerAccessEvent? access = await dbContext.LockerAccessEvents.AsNoTracking()
                 .Where(item => item.LockerCompartmentId == compartment.Id &&

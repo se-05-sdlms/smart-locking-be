@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using smart_locking_be.Application.DTOs.Incidents;
 using smart_locking_be.Application.DTOs.Lockers;
+using smart_locking_be.Application.Exceptions;
 using smart_locking_be.Application.Interfaces.Services;
 using smart_locking_be.Domain.Entities;
 using smart_locking_be.Domain.Enums;
@@ -248,6 +249,58 @@ public sealed class IncidentDispatchPostgreSqlConcurrencyTests
         Assert.Null(txParcel);
         Assert.Equal(txLocker.TransactionId, dbLockerScope.Database.CurrentTransaction?.TransactionId);
         await txLocker.CommitAsync();
+    }
+
+    [Fact]
+    public async Task PostgreSqlConcurrentAdminAndOperatorAcceptance_RecordsOneTransition()
+    {
+        string? connection = GetConnectionString();
+        if (string.IsNullOrWhiteSpace(connection))
+        {
+            return;
+        }
+
+        var dbOptions = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options;
+        await using var setup = new ApplicationDbContext(dbOptions);
+        await setup.Database.MigrateAsync();
+        var clock = new IncidentDispatchWorkflowUnitTests.MutableTimeProvider(DateTimeOffset.UtcNow);
+        var (admin, op, _, locker, _, _, resident, _, _) = IncidentDispatchWorkflowUnitTests.SeedScenario(setup, clock.GetUtcNow());
+        var settings = Options.Create(new IncidentSlaOptions());
+        var setupService = new IncidentService(setup, clock, new Sha256TokenHashService(), null, settings);
+        const string opRole = nameof(UserRole.LockerOperator);
+        var incident = await setupService.CreateResidentIncidentAsync(resident.Id,
+            new CreateIncidentRequest("Other", "SLA race", "Acknowledge race", LockerId: locker.Id, Category: "Other"));
+        clock.Advance(TimeSpan.FromHours(9));
+        var assigned = await setupService.AssignOperatorAsync(admin.Id, incident.Id, new AssignIncidentOperatorRequest(op.Id));
+        Assert.Equal(1, (await new IncidentSlaService(setup, settings, clock).RunAsync()).Escalated);
+        var detail = await setupService.GetIncidentAsync(op.Id, opRole, incident.Id);
+        Assert.NotNull(detail.SlaEscalationId);
+        Assert.True(detail.EscalatedAt > assigned.UpdatedAt);
+        var queue = await setupService.GetOperationalIncidentsAsync(op.Id, opRole, status: null, awaitingAcknowledgement: true);
+        Assert.Equal(incident.Id, Assert.Single(queue).Id);
+        Assert.Equal(1, (await setupService.GetOperationalSummaryAsync(op.Id, opRole)).AwaitingAcknowledgement);
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        await using var adminDb = new ApplicationDbContext(dbOptions);
+        await using var opDb = new ApplicationDbContext(dbOptions);
+        var adminService = new IncidentService(adminDb, clock, new Sha256TokenHashService(), null, settings);
+        var opService = new IncidentService(opDb, clock, new Sha256TokenHashService(), null, settings);
+        var opClaim = new UpdateIncidentStatusRequest(IncidentStatus.Investigating, ExpectedSlaEscalationId: detail.SlaEscalationId);
+        var adminClaim = adminService.UpdateStatusAsync(admin.Id, nameof(UserRole.Administrator), incident.Id,
+            new UpdateIncidentStatusRequest(IncidentStatus.Investigating));
+        var opResult = Record.ExceptionAsync(() => opService.UpdateStatusAsync(op.Id, opRole, incident.Id, opClaim));
+        await Task.WhenAll(adminClaim, opResult);
+        Assert.Equal(IncidentStatus.Investigating, (await adminClaim).Status);
+        Exception? rejected = await opResult;
+        if (rejected is not null)
+        {
+            Assert.IsType<ConflictException>(rejected);
+        }
+
+        var action = await setup.IncidentActions.AsNoTracking().SingleAsync(a => a.IncidentId == incident.Id &&
+            a.FromStatus == IncidentStatus.Escalated && a.ToStatus == IncidentStatus.Investigating);
+        Assert.Equal(rejected is null ? op.Id : admin.Id, action.ActionByUserId);
+        Assert.Equal(IncidentStatus.Investigating, (await setupService.GetIncidentAsync(op.Id, opRole, incident.Id)).Status);
     }
 
     private sealed class NoopCommandDispatcher : ILockerCommandDispatcher

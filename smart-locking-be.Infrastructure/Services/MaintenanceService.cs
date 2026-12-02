@@ -105,9 +105,10 @@ public sealed class MaintenanceService(ApplicationDbContext dbContext, TimeProvi
             CreatedAt = now
         });
         dbContext.MaintenanceRequests.Add(entity);
+        Incident? linkedIncident = null;
         if (request.IncidentId.HasValue)
         {
-            Incident? linkedIncident = await dbContext.Incidents.SingleOrDefaultAsync(i => i.Id == request.IncidentId.Value, cancellationToken);
+            linkedIncident = await dbContext.Incidents.SingleOrDefaultAsync(i => i.Id == request.IncidentId.Value, cancellationToken);
             if (linkedIncident is not null && dbContext.Database.IsRelational())
             {
                 await dbContext.Entry(linkedIncident).ReloadAsync(cancellationToken);
@@ -140,17 +141,12 @@ public sealed class MaintenanceService(ApplicationDbContext dbContext, TimeProvi
                 CreatedAt = now,
                 IsPublic = true
             });
-            AddAudit(userId, "Maintenance.Created", entity.Id, entity.Description, now);
-            await dbContext.SaveChangesAsync(cancellationToken);
-            if (linkedIncident.LockerDispatchId.HasValue)
-            {
-                await IncidentService.CompleteDispatchIfFinishedAsync(dbContext, linkedIncident.LockerDispatchId.Value, now, cancellationToken);
-                await dbContext.SaveChangesAsync(cancellationToken);
-            }
         }
-        else
+        AddAudit(userId, "Maintenance.Created", entity.Id, entity.Description, now);
+        await dbContext.SaveChangesAsync(cancellationToken);
+        if (linkedIncident?.LockerDispatchId is Guid dispatchId)
         {
-            AddAudit(userId, "Maintenance.Created", entity.Id, entity.Description, now);
+            await IncidentService.CompleteDispatchIfFinishedAsync(dbContext, dispatchId, now, cancellationToken);
             await dbContext.SaveChangesAsync(cancellationToken);
         }
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
@@ -252,20 +248,9 @@ public sealed class MaintenanceService(ApplicationDbContext dbContext, TimeProvi
                     IsPublic = true
                 });
 
-                LockerDispatch? lockerActiveDispatch = await dbContext.LockerDispatches
-                    .Include(d => d.OperatorUser)
-                        .ThenInclude(u => u!.ResidentProfile)
-                    .Where(d => d.LockerId == entity.LockerId &&
-                                (d.Status == LockerDispatchStatus.Queued ||
-                                 d.Status == LockerDispatchStatus.EnRoute ||
-                                 d.Status == LockerDispatchStatus.OnSite))
-                    .OrderByDescending(d => d.Status)
-                    .ThenBy(d => d.CreatedAt)
-                    .FirstOrDefaultAsync(cancellationToken);
-
-                if (lockerActiveDispatch is not null &&
-                    linkedIncident.Status == IncidentStatus.Investigating &&
-                    (hadActiveDispatchLink || linkedIncident.RequiresSiteVisit))
+                if (linkedIncident.Status == IncidentStatus.Investigating &&
+                    (hadActiveDispatchLink || linkedIncident.RequiresSiteVisit) &&
+                    await IncidentService.ActiveDispatchesForLocker(dbContext, entity.LockerId).AnyAsync(cancellationToken))
                 {
                     Locker locker = await dbContext.Lockers.SingleAsync(l => l.Id == entity.LockerId, cancellationToken);
                     await IncidentService.AttachOrCreateDispatchCoreAsync(

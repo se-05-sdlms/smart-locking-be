@@ -254,14 +254,5 @@ public sealed record DepartLockerDispatchRequest(
     string? Notes = null,
     string? IdempotencyKey = null);
 
-public sealed record UpdateLockerDispatchEtaRequest(
-    int? EstimatedMinutes = null,
-    string? Notes = null,
-    string? IdempotencyKey = null);
-
-public sealed record ArriveLockerDispatchRequest(
-    string? Notes = null);
-
 public sealed record CompleteLockerDispatchRequest(
-    string? ResolutionSummary = null,
-    bool ResolveAllLinkedIncidents = false);
+    string? ResolutionSummary = null);
