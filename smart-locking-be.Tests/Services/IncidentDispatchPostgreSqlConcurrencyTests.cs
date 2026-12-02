@@ -112,9 +112,15 @@ public sealed class IncidentDispatchPostgreSqlConcurrencyTests : IAsyncLifetime
         var taskB = svcB.CreateResidentIncidentAsync(res2.Id, new CreateIncidentRequest("Locker", "Tủ lỗi B", "Mất nguồn B", LockerId: locker.Id));
         var results = await Task.WhenAll(taskA, taskB);
 
-        Assert.NotNull(results[0].ActiveDispatch);
-        Assert.NotNull(results[1].ActiveDispatch);
-        Assert.Equal(results[0].ActiveDispatch!.Id, results[1].ActiveDispatch!.Id);
+        Assert.Null(results[0].ActiveDispatch);
+        Assert.Null(results[1].ActiveDispatch);
+
+        List<Incident> saved = await setupDb.Incidents.AsNoTracking()
+            .Where(i => i.Id == results[0].Id || i.Id == results[1].Id)
+            .ToListAsync();
+        Assert.Equal(2, saved.Count);
+        Assert.All(saved, i => Assert.NotNull(i.LockerDispatchId));
+        Assert.Equal(saved[0].LockerDispatchId, saved[1].LockerDispatchId);
 
         int activeCount = await setupDb.LockerDispatches.CountAsync(
             d => d.LockerId == locker.Id &&
