@@ -41,13 +41,14 @@ public sealed class NotificationService(
                 notification.Title,
                 notification.Message,
                 notification.DeliveryRequestId,
-        notification.ReturnRequestId,
+                notification.ReturnRequestId,
                 notification.ParcelId,
                 notification.IncidentId,
                 notification.PaymentTransactionId,
                 notification.IsRead,
                 notification.ReadAt,
-                notification.CreatedAt))
+                notification.CreatedAt,
+                notification.LockerId))
             .ToListAsync(cancellationToken);
     }
 
@@ -156,7 +157,8 @@ public sealed class NotificationService(
         notification.PaymentTransactionId,
         notification.IsRead,
         notification.ReadAt,
-        notification.CreatedAt);
+        notification.CreatedAt,
+        notification.LockerId);
 
     private static NotificationRuleResponse ToResponse(NotificationRule rule) => new(
         rule.Id,

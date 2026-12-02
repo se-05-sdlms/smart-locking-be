@@ -36,4 +36,38 @@ public class AdminController(
     {
         return Ok(await adminForecastService.GetForecastAsync(horizonDays ?? 7, cancellationToken));
     }
+
+    [HttpGet("forecast/lockers/{lockerId:guid}/early-pickup-candidates")]
+    public async Task<IActionResult> GetEarlyPickupCandidates(
+        Guid lockerId,
+        CancellationToken cancellationToken)
+    {
+        return Ok(await adminForecastService.GetEarlyPickupCandidatesAsync(lockerId, cancellationToken));
+    }
+
+    [HttpPost("forecast/lockers/{lockerId:guid}/early-pickup-reminders")]
+    public async Task<IActionResult> SendEarlyPickupReminders(
+        Guid lockerId,
+        [FromBody] SendEarlyPickupRemindersRequest request,
+        CancellationToken cancellationToken)
+    {
+        return Ok(await adminForecastService.SendEarlyPickupRemindersAsync(
+            User.GetRequiredUserId(),
+            lockerId,
+            request,
+            cancellationToken));
+    }
+
+    [HttpPost("forecast/lockers/{lockerId:guid}/notify-operator")]
+    public async Task<IActionResult> NotifyOperatorForCapacity(
+        Guid lockerId,
+        [FromBody] NotifyForecastOperatorRequest request,
+        CancellationToken cancellationToken)
+    {
+        return Ok(await adminForecastService.NotifyOperatorForCapacityAsync(
+            User.GetRequiredUserId(),
+            lockerId,
+            request,
+            cancellationToken));
+    }
 }

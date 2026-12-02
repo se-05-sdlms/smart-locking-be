@@ -2128,6 +2128,8 @@ public sealed class IncidentDispatchWorkflowUnitTests
         public Guid EnqueueParcelTransferred(Guid residentUserId, Guid deliveryRequestId, Guid parcelId, string collectionAddress) => Guid.NewGuid();
         public Guid EnqueueParcelStored(Guid residentUserId, Guid deliveryRequestId, Guid parcelId, string lockerCode, string compartmentCode) => Guid.NewGuid();
         public Guid EnqueueParcelPickupReminder(Guid residentUserId, Guid deliveryRequestId, Guid parcelId, string lockerCode, int daysUntilTransfer, bool isOverdue) => Guid.NewGuid();
+        public Guid EnqueueProactiveEarlyPickupSuggestion(Guid residentUserId, Guid deliveryRequestId, Guid parcelId, string message) => Guid.NewGuid();
+        public Guid EnqueueOperatorCapacityAlert(Guid operatorUserId, Guid lockerId, string lockerCode, int targetCompartmentsToFree, DateTimeOffset? deadlineAt, string? note = null) => Guid.NewGuid();
     }
 
     internal sealed class MutableTimeProvider(DateTimeOffset initial) : TimeProvider

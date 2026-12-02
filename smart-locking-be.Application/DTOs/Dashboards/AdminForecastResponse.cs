@@ -8,7 +8,8 @@ public sealed record AdminForecastResponse(
     int ForecastPeakOccupiedCompartments,
     int ForecastPeakOccupancyPercent,
     IReadOnlyList<DailyForecastResponse> DailyForecast,
-    IReadOnlyList<LockerForecastResponse> AtRiskLockers);
+    IReadOnlyList<LockerForecastResponse> AtRiskLockers,
+    int TotalAllocatableCompartments = 0);
 
 public sealed record DailyForecastResponse(
     DateOnly Date,
@@ -26,4 +27,18 @@ public sealed record LockerForecastResponse(
     int ForecastOccupiedCompartments,
     int ForecastOccupancyPercent,
     string RiskLevel,
-    string Reason);
+    string Reason,
+    int AllocatableCompartments = 0,
+    int DoorOpenCompartments = 0,
+    int ActiveReservationCount = 0,
+    int ReturnBlockedCompartments = 0,
+    int PeakShortfallCompartments = 0,
+    DateTimeOffset? FirstShortfallStart = null,
+    DateTimeOffset? FirstShortfallEnd = null,
+    string? FirstShortfallLabel = null,
+    string Confidence = "medium",
+    ForecastAssignedOperatorResponse? AssignedOperator = null,
+    IReadOnlyList<ForecastSuggestedActionResponse>? SuggestedActions = null,
+    int FirstShortfallCompartments = 0,
+    string? PeakShortfallLabel = null,
+    string? ForecastSnapshot = null);
