@@ -41,4 +41,18 @@ public interface IPushNotificationService
         int daysUntilTransfer,
         bool isOverdue);
 
+    Guid EnqueueProactiveEarlyPickupSuggestion(
+        Guid residentUserId,
+        Guid deliveryRequestId,
+        Guid parcelId,
+        string message);
+
+    Guid EnqueueOperatorCapacityAlert(
+        Guid operatorUserId,
+        Guid lockerId,
+        string lockerCode,
+        int targetCompartmentsToFree,
+        DateTimeOffset? deadlineAt,
+        string? note = null);
+
 }

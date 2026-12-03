@@ -60,7 +60,7 @@ public sealed class OperatorTaskAssigneePostgresTests : IAsyncLifetime
             },
             new OperatorAssignment { Id = assignmentId, OperatorUserId = ownerId, LockerId = lockerId, AssignedByUserId = adminId, AssignedAt = Now.AddDays(-1) },
             new OperatorAssignment { Id = Guid.NewGuid(), OperatorUserId = viewerId, LockerId = anchorId, AssignedByUserId = adminId, AssignedAt = Now.AddDays(-1) },
-            Incident(assignedId, ownerId), Incident(unassignedId, null),
+            Incident(assignedId, ownerId, Now), Incident(unassignedId, null),
             new MaintenanceRequest { Id = Guid.NewGuid(), LockerId = lockerId, CreatedByUserId = ownerId, Description = "Maintenance", Priority = MaintenancePriority.Normal, Status = MaintenanceStatus.Open, CreatedAt = Now },
             new Parcel
             {
@@ -156,7 +156,7 @@ public sealed class OperatorTaskAssigneePostgresTests : IAsyncLifetime
         Assert.Equal(4, (await Service(db, Now.AddHours(1)).ListAsync(ownerId, nameof(UserRole.LockerOperator), 0, 100, lockerId, default)).Items.Count);
     }
 
-    private Incident Incident(Guid id, Guid? owner) => new() { Id = id, LockerId = lockerId, AssignedOperatorUserId = owner, Title = "Locker incident", Type = "Locker", Status = IncidentStatus.Open, CreatedAt = Now };
+    private Incident Incident(Guid id, Guid? owner, DateTimeOffset? acknowledgedAt = null) => new() { Id = id, LockerId = lockerId, AssignedOperatorUserId = owner, AcknowledgedAt = acknowledgedAt, Title = "Locker incident", Type = "Locker", Status = IncidentStatus.Open, CreatedAt = Now };
     private ApplicationDbContext Context() => new(new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connectionString).AddInterceptors(counter).Options);
     private static OperatorTaskService Service(ApplicationDbContext db, DateTimeOffset now) => new(db, new FixedClock(now), Microsoft.Extensions.Options.Options.Create(new IncidentSlaOptions { Enabled = true }));
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider { public override DateTimeOffset GetUtcNow() => now; }

@@ -74,6 +74,7 @@ public sealed class ParcelService(ApplicationDbContext dbContext, IPushNotificat
                 parcel.DeliveryRequest.Locker.Address,
                 parcel.DeliveryRequest.AllocatedCompartmentId!.Value,
                 parcel.DeliveryRequest.AllocatedCompartment!.Code,
+                parcel.DeliveryRequest.ParcelImageUrl,
                 parcel.StoredAt,
                 parcel.PickupDueAt,
                 parcel.MaxStorageUntil,
@@ -261,8 +262,10 @@ public sealed class ParcelService(ApplicationDbContext dbContext, IPushNotificat
         Guid parcelId,
         Guid? residentUserId,
         DateTimeOffset completedAt,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ICollection<Func<CancellationToken, Task>>? postCommitActions = null)
     {
+        bool ownsTransaction = dbContext.Database.CurrentTransaction is null;
         await using var transaction = await ParcelTransitionLock.AcquireAsync(dbContext, parcelId, cancellationToken);
         Parcel parcel = await dbContext.Parcels
             .Include(item => item.DeliveryRequest)
@@ -293,7 +296,14 @@ public sealed class ParcelService(ApplicationDbContext dbContext, IPushNotificat
         });
         await dbContext.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
-        await PublishAsync(parcel, completedAt, cancellationToken);
+        if (!ownsTransaction && postCommitActions is not null)
+        {
+            postCommitActions.Add(ct => PublishAsync(parcel, completedAt, ct));
+        }
+        else
+        {
+            await PublishAsync(parcel, completedAt, cancellationToken);
+        }
     }
 
 

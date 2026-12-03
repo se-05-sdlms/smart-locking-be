@@ -54,6 +54,8 @@ public sealed class Notification
     /// </summary>
     public Guid? IncidentId { get; set; }
 
+    public Guid? LockerId { get; set; }
+
     /// <summary>
     /// Mã định danh giao dịch thanh toán liên quan nếu thông báo phát sinh từ thanh toán.
     /// </summary>

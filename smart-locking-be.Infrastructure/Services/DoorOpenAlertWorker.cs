@@ -51,8 +51,19 @@ public sealed class DoorOpenAlertWorker(
             .Where(item => item.DoorStatus == DoorStatus.Open)
             .ToListAsync(cancellationToken);
 
-        foreach (LockerCompartment compartment in openDoors)
+        foreach (LockerCompartment candidate in openDoors)
         {
+            await using var tx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
+                ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+                : null;
+            await LockerAvailability.LockScopeAsync(dbContext, candidate.LockerId, cancellationToken);
+
+            LockerCompartment? compartment = await dbContext.LockerCompartments
+                .AsNoTracking()
+                .Include(item => item.Locker)
+                .SingleOrDefaultAsync(item => item.Id == candidate.Id, cancellationToken);
+            if (compartment is null || compartment.DoorStatus != DoorStatus.Open) continue;
+
             LockerEvent? opened = await dbContext.LockerEvents.AsNoTracking()
                 .Where(item => item.LockerCompartmentId == compartment.Id && item.EventType == LockerEventType.DoorChanged)
                 .OrderByDescending(item => item.OccurredAt)
@@ -63,7 +74,7 @@ public sealed class DoorOpenAlertWorker(
             DateTimeOffset alertSince = opened?.ReceivedAt ?? DateTimeOffset.MinValue;
             if (openedAt > now - timeout) continue;
 
-            bool alerted = await dbContext.Incidents.AnyAsync(item =>
+            bool alerted = await dbContext.Incidents.AsNoTracking().AnyAsync(item =>
                 item.LockerCompartmentId == compartment.Id && item.Type == "DoorOpenTooLong" &&
                 (item.Status != IncidentStatus.Resolved || item.CreatedAt >= alertSince), cancellationToken);
             if (alerted) continue;
@@ -79,9 +90,12 @@ public sealed class DoorOpenAlertWorker(
                 .Select(item => (Guid?)item.OperatorUserId)
                 .FirstOrDefaultAsync(cancellationToken);
             string title = $"Cửa ngăn {compartment.Code} chưa đóng";
+            Guid incidentId = Guid.NewGuid();
             Incident incident = new()
             {
-                Id = Guid.NewGuid(),
+                Id = incidentId,
+                ReferenceCode = $"INC-{incidentId.ToString("N")[..8].ToUpperInvariant()}",
+                Category = "DoorOpenTooLong",
                 LockerId = compartment.LockerId,
                 LockerCompartmentId = compartment.Id,
                 DeliveryRequestId = access?.DeliveryRequestId,
@@ -91,6 +105,9 @@ public sealed class DoorOpenAlertWorker(
                 Type = "DoorOpenTooLong",
                 Source = IncidentSource.System,
                 Status = IncidentStatus.Open,
+                HandlingMode = IncidentHandlingMode.OnSiteRequired,
+                WorkflowStage = IncidentWorkflowStage.QueuedForSiteVisit,
+                RequiresSiteVisit = true,
                 Title = title,
                 Description = $"Cửa ngăn đã mở liên tục từ {openedAt:dd/MM/yyyy HH:mm:ss}.",
                 CreatedAt = now,
@@ -128,7 +145,18 @@ public sealed class DoorOpenAlertWorker(
                     CreatedAt = now
                 });
 
+            List<Guid> pushIds = [];
+            await IncidentService.AttachOrCreateDispatchCoreAsync(
+                dbContext,
+                incident,
+                compartment.Locker,
+                now,
+                pushIds,
+                notifyReporter: false,
+                cancellationToken);
+
             await dbContext.SaveChangesAsync(cancellationToken);
+            if (tx is not null) await tx.CommitAsync(cancellationToken);
             RealtimeEvent message = new("LockerDeviceAlert", incident.Id, compartment.LockerId,
                 "DoorOpenTooLong", title, now);
             await notifier.PublishToLockerAsync(compartment.LockerId, message, cancellationToken);

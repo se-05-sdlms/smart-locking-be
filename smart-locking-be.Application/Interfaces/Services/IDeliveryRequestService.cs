@@ -74,5 +74,6 @@ public interface IDeliveryRequestService
     Task FinalizeDropOffAsync(
         Guid requestId,
         DateTimeOffset completedAt,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        ICollection<Func<CancellationToken, Task>>? postCommitActions = null);
 }

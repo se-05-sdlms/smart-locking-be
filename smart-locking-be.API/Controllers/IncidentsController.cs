@@ -35,7 +35,6 @@ public sealed class IncidentsController(IIncidentService incidentService) : Cont
         return Ok(await incidentService.GetIncidentAsync(userId, role, id, cancellationToken));
     }
 
-
     [HttpPost("guest")]
     [AllowAnonymous]
     [EnableRateLimiting(RateLimitPolicyNames.PublicApi)]
@@ -46,5 +45,23 @@ public sealed class IncidentsController(IIncidentService incidentService) : Cont
         string? token = Request.Headers["X-Guest-Session-Token"].FirstOrDefault();
         GuestIncidentResponse response = await incidentService.CreateGuestIncidentAsync(request, token, cancellationToken);
         return StatusCode(StatusCodes.Status201Created, response);
+    }
+
+    [HttpGet("guest/{referenceCode}")]
+    [AllowAnonymous]
+    [EnableRateLimiting(RateLimitPolicyNames.PublicApi)]
+    public async Task<IActionResult> GetGuestByReference(
+        string referenceCode,
+        [FromQuery] string? lockerCode,
+        CancellationToken cancellationToken)
+    {
+        string? lookupToken = Request.Headers["X-Incident-Lookup-Token"].FirstOrDefault();
+        string? guestSessionToken = Request.Headers["X-Guest-Session-Token"].FirstOrDefault();
+        return Ok(await incidentService.GetGuestIncidentByReferenceAsync(
+            referenceCode,
+            lockerCode,
+            lookupToken,
+            guestSessionToken,
+            cancellationToken));
     }
 }

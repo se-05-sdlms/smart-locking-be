@@ -2,7 +2,13 @@ namespace smart_locking_be.Infrastructure.Services;
 
 internal static class ParcelTimeline
 {
-    private static readonly TimeSpan VietnamOffset = TimeSpan.FromHours(7);
+    internal static readonly TimeSpan VietnamOffset = TimeSpan.FromHours(7);
+
+    internal static DateTimeOffset ToVietnamTime(DateTimeOffset instant) =>
+        instant.ToOffset(VietnamOffset);
+
+    internal static DateOnly GetVietnamDate(DateTimeOffset instant) =>
+        DateOnly.FromDateTime(instant.ToOffset(VietnamOffset).DateTime);
 
     public static (DateTimeOffset CountStart, DateTimeOffset PickupDue, DateTimeOffset TransferEligible) GetDeadlines(
         DateTimeOffset storedAt,

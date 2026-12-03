@@ -10,9 +10,15 @@ public sealed class IncidentConfiguration() : BaseConfiguration<Incident>(entity
     {
         Varchar(builder.Property(entity => entity.ReporterName)).HasMaxLength(150);
         Varchar(builder.Property(entity => entity.ReporterPhone)).HasMaxLength(20);
+        Varchar(builder.Property(entity => entity.ReferenceCode)).IsRequired().HasMaxLength(20).HasDefaultValue(string.Empty);
+        Varchar(builder.Property(entity => entity.GuestLookupTokenHash)).HasMaxLength(128);
+        Varchar(builder.Property(entity => entity.Category)).HasMaxLength(100);
         Varchar(builder.Property(entity => entity.Type)).IsRequired().HasMaxLength(100);
         EnumAsString(builder.Property(entity => entity.Source)).IsRequired();
         EnumAsString(builder.Property(entity => entity.Status)).IsRequired();
+        EnumAsString(builder.Property(entity => entity.HandlingMode)).IsRequired();
+        EnumAsString(builder.Property(entity => entity.WorkflowStage)).IsRequired();
+        builder.Property(entity => entity.RequiresSiteVisit).IsRequired().HasDefaultValue(false);
         Varchar(builder.Property(entity => entity.Title)).IsRequired().HasMaxLength(200);
         Text(builder.Property(entity => entity.Description)).IsRequired();
         Varchar(builder.Property(entity => entity.EvidenceUrl)).HasMaxLength(2048);
@@ -50,9 +56,19 @@ public sealed class IncidentConfiguration() : BaseConfiguration<Incident>(entity
             .WithMany(user => user.AssignedIncidents)
             .HasForeignKey(entity => entity.AssignedOperatorUserId)
             .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne(entity => entity.LockerDispatch)
+            .WithMany(dispatch => dispatch.Incidents)
+            .HasForeignKey(entity => entity.LockerDispatchId)
+            .OnDelete(DeleteBehavior.SetNull);
 
         builder.HasIndex(entity => new { entity.Status, entity.AssignedOperatorUserId })
             .HasDatabaseName("IX_Incident_Status_AssignedOperator");
+        builder.HasIndex(entity => entity.ReferenceCode)
+            .HasDatabaseName("IX_Incident_ReferenceCode");
+        builder.HasIndex(entity => entity.GuestLookupTokenHash)
+            .HasDatabaseName("IX_Incident_GuestLookupTokenHash");
+        builder.HasIndex(entity => entity.LockerDispatchId)
+            .HasDatabaseName("IX_Incident_LockerDispatchId");
         builder.HasIndex(entity => entity.ParcelId)
             .HasDatabaseName("IX_Incident_ParcelId");
         builder.HasIndex(entity => entity.ReturnRequestId)

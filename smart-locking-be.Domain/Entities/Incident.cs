@@ -63,6 +63,21 @@ public sealed class Incident
     public Guid? AssignedOperatorUserId { get; set; }
 
     /// <summary>
+    /// Mã tham chiếu ngắn gọn hiển thị cho người báo cáo (ví dụ: INC-1234ABCD).
+    /// </summary>
+    public string ReferenceCode { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Hash của mã tra cứu riêng (ít nhất 128 bit) cấp một lần cho sự cố guest.
+    /// </summary>
+    public string? GuestLookupTokenHash { get; set; }
+
+    /// <summary>
+    /// Mã phân loại chi tiết theo mẫu báo cáo (CannotOpenCompartment, LockerMalfunction, ...).
+    /// </summary>
+    public string? Category { get; set; }
+
+    /// <summary>
     /// Mã loại sự cố.
     /// </summary>
     public string Type { get; set; } = string.Empty;
@@ -76,6 +91,31 @@ public sealed class Incident
     /// Trạng thái xử lý sự cố: Open, Investigating, Resolved hoặc Escalated.
     /// </summary>
     public IncidentStatus Status { get; set; }
+
+    /// <summary>
+    /// Phương thức xử lý dự kiến của sự cố.
+    /// </summary>
+    public IncidentHandlingMode HandlingMode { get; set; } = IncidentHandlingMode.Remote;
+
+    /// <summary>
+    /// Bước tiến độ hiện tại trong quy trình xử lý sự cố.
+    /// </summary>
+    public IncidentWorkflowStage WorkflowStage { get; set; } = IncidentWorkflowStage.Submitted;
+
+    /// <summary>
+    /// Đánh dấu sự cố cần nhân viên vận hành tới kiểm tra tại tủ.
+    /// </summary>
+    public bool RequiresSiteVisit { get; set; }
+
+    /// <summary>
+    /// Chuyến điều phối đến tủ hiện tại nếu sự cố được xếp vào hàng đợi tới tủ.
+    /// </summary>
+    public Guid? LockerDispatchId { get; set; }
+
+    /// <summary>
+    /// Thời điểm nhân viên tiếp nhận xử lý sự cố.
+    /// </summary>
+    public DateTimeOffset? AcknowledgedAt { get; set; }
 
     /// <summary>
     /// Tiêu đề tóm tắt sự cố.
@@ -156,6 +196,11 @@ public sealed class Incident
     /// Nhân viên vận hành được phân công xử lý sự cố.
     /// </summary>
     public User? AssignedOperatorUser { get; set; }
+
+    /// <summary>
+    /// Chuyến điều phối đến tủ mà sự cố này đang gắn vào nếu có.
+    /// </summary>
+    public LockerDispatch? LockerDispatch { get; set; }
 
     /// <summary>
     /// Các thông báo liên quan đến sự cố.

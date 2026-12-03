@@ -33,6 +33,6 @@ public sealed class ReturnPickupClientAddressTests
         }
         public Task<ReturnPickupSessionResponse> GetAsync(Guid id, string guestSessionToken, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<ReturnPickupSessionResponse> OpenCompartmentAsync(Guid id, string guestSessionToken, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task FinalizePickupAsync(Guid id, DateTimeOffset completedAt, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task FinalizePickupAsync(Guid id, DateTimeOffset completedAt, CancellationToken cancellationToken = default, ICollection<Func<CancellationToken, Task>>? postCommitActions = null) => throw new NotSupportedException();
     }
 }

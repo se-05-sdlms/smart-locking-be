@@ -14,6 +14,10 @@ public interface IReturnRequestService
     Task<ReturnRequestResponse> GetAsync(Guid residentUserId, Guid id, CancellationToken cancellationToken = default);
     Task<ReturnUnlockResponse> OpenCompartmentAsync(Guid residentUserId, Guid id, CancellationToken cancellationToken = default);
     Task<ReturnRequestResponse> CancelAsync(Guid residentUserId, Guid id, CancellationToken cancellationToken = default);
-    Task FinalizeDepositAsync(Guid id, DateTimeOffset completedAt, CancellationToken cancellationToken = default);
+    Task FinalizeDepositAsync(
+        Guid id,
+        DateTimeOffset completedAt,
+        CancellationToken cancellationToken = default,
+        ICollection<Func<CancellationToken, Task>>? postCommitActions = null);
     Task<int> ExpireReservationsAsync(CancellationToken cancellationToken = default);
 }

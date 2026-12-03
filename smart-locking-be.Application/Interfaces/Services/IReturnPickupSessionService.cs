@@ -22,5 +22,6 @@ public interface IReturnPickupSessionService
     Task FinalizePickupAsync(
         Guid id,
         DateTimeOffset completedAt,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        ICollection<Func<CancellationToken, Task>>? postCommitActions = null);
 }

@@ -113,4 +113,9 @@ public sealed class Locker
     /// Các yêu cầu bảo trì đối với tủ locker.
     /// </summary>
     public ICollection<MaintenanceRequest> MaintenanceRequests { get; set; } = new List<MaintenanceRequest>();
+
+    /// <summary>
+    /// Các chuyến điều phối nhân viên đến tủ locker này.
+    /// </summary>
+    public ICollection<LockerDispatch> Dispatches { get; set; } = new List<LockerDispatch>();
 }

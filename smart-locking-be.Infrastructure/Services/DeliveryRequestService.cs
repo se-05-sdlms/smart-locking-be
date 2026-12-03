@@ -738,7 +738,8 @@ public sealed class DeliveryRequestService(
     public async Task FinalizeDropOffAsync(
         Guid requestId,
         DateTimeOffset completedAt,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ICollection<Func<CancellationToken, Task>>? postCommitActions = null)
     {
         DeliveryRequest deliveryRequest = await dbContext.DeliveryRequests
             .Include(item => item.SystemPolicy)
@@ -746,6 +747,12 @@ public sealed class DeliveryRequestService(
             .SingleOrDefaultAsync(item => item.Id == requestId, cancellationToken)
             ?? throw new NotFoundException(DeliveryErrorCodes.NotFound, "Delivery request not found.");
         if (deliveryRequest.Status == DeliveryRequestStatus.Deposited)
+        {
+            return;
+        }
+        if (postCommitActions is not null
+            && deliveryRequest.Status == DeliveryRequestStatus.Expired
+            && deliveryRequest.FailureCode == DeliveryRequestFailureCode.ReservationExpired)
         {
             return;
         }
@@ -763,10 +770,17 @@ public sealed class DeliveryRequestService(
 
         if (deliveryRequest.ReservationExpiresAt.HasValue && deliveryRequest.ReservationExpiresAt <= now)
         {
+            await compartmentAllocationService.ReleaseAsync(deliveryRequest.Id, null, now, cancellationToken);
             deliveryRequest.Status = DeliveryRequestStatus.Expired;
             deliveryRequest.FailureCode = DeliveryRequestFailureCode.ReservationExpired;
+            deliveryRequest.CompartmentReleasedAt ??= now;
             deliveryRequest.UpdatedAt = now;
+            AddAudit(null, "DeliveryRequest.Expired", deliveryRequest, "Compartment reservation expired before drop-off completion.", now);
             await dbContext.SaveChangesAsync(cancellationToken);
+            if (postCommitActions is not null)
+            {
+                return;
+            }
             throw new GoneException(DeliveryErrorCodes.SessionExpired, "Compartment reservation has expired.");
         }
 
@@ -823,16 +837,29 @@ public sealed class DeliveryRequestService(
             compartmentCode);
         AddAudit(null, "DeliveryRequest.Deposited", deliveryRequest, $"ParcelId={parcel.Id}", now);
         await dbContext.SaveChangesAsync(cancellationToken);
-        await pushNotificationService.TrySendAsync(pushNotificationId, cancellationToken);
-        if (realtimeNotifier is not null)
+
+        async Task DispatchNotificationsAsync(CancellationToken ct)
         {
-            await realtimeNotifier.PublishToLockerAsync(deliveryRequest.LockerId, new RealtimeEvent(
-                "ParcelStored",
-                parcel.Id,
-                deliveryRequest.LockerId,
-                parcel.Status.ToString(),
-                "Parcel stored in locker.",
-                now), cancellationToken);
+            await pushNotificationService.TrySendAsync(pushNotificationId, ct);
+            if (realtimeNotifier is not null)
+            {
+                await realtimeNotifier.PublishToLockerAsync(deliveryRequest.LockerId, new RealtimeEvent(
+                    "ParcelStored",
+                    parcel.Id,
+                    deliveryRequest.LockerId,
+                    parcel.Status.ToString(),
+                    "Parcel stored in locker.",
+                    now), ct);
+            }
+        }
+
+        if (dbContext.Database.CurrentTransaction is not null && postCommitActions is not null)
+        {
+            postCommitActions.Add(DispatchNotificationsAsync);
+        }
+        else
+        {
+            await DispatchNotificationsAsync(cancellationToken);
         }
 
     }

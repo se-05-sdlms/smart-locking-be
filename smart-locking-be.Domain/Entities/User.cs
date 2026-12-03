@@ -165,4 +165,9 @@ public sealed class User
     /// Các audit record có actor là User.
     /// </summary>
     public ICollection<AuditLog> AuditLogs { get; set; } = new List<AuditLog>();
+
+    /// <summary>
+    /// Các chuyến điều phối đến tủ do Operator/Admin thực hiện.
+    /// </summary>
+    public ICollection<LockerDispatch> LockerDispatches { get; set; } = new List<LockerDispatch>();
 }

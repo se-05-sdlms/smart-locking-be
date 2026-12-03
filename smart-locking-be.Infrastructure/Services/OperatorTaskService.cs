@@ -33,6 +33,7 @@ public sealed class OperatorTaskService(ApplicationDbContext db, TimeProvider cl
                 x.Type,
                 x.Status,
                 x.CreatedAt,
+                x.AcknowledgedAt,
                 x.AssignedOperatorUserId,
                 AssignedOperatorName = x.AssignedOperatorUser == null ? null :
                     (x.AssignedOperatorUser.ResidentProfile == null ? null : x.AssignedOperatorUser.ResidentProfile.FullName)
@@ -48,7 +49,7 @@ public sealed class OperatorTaskService(ApplicationDbContext db, TimeProvider cl
         {
             IncidentPriority priority = IncidentSlaService.GetPriority(x.Type);
             SlaTargets targets = IncidentSlaService.TargetsFor(priority, policy, sla.Value);
-            int minutes = x.Status == IncidentStatus.Open && x.AssignedOperatorUserId == null ? targets.AcknowledgeMinutes : targets.ResolveMinutes;
+            int minutes = x.Status == IncidentStatus.Open && x.AcknowledgedAt == null ? targets.AcknowledgeMinutes : targets.ResolveMinutes;
             DateTimeOffset? due = sla.Value.Enabled ? x.CreatedAt.AddMinutes(minutes) : null;
             return new OperatorTaskResponse("incident", x.Id, x.LockerId, x.LockerCode, x.Title, priority.ToString(), x.Status.ToString(), due, x.CreatedAt, $"/api/incidents/{x.Id}", x.AssignedOperatorUserId, x.AssignedOperatorName);
         }).Concat(maintenance.Select(x => new OperatorTaskResponse("maintenance", x.Id, x.LockerId, x.LockerCode, x.Description,

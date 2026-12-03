@@ -14,7 +14,8 @@ public sealed record NotificationResponse(
     Guid? PaymentTransactionId,
     bool IsRead,
     DateTimeOffset? ReadAt,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    Guid? LockerId = null);
 
 public sealed record MarkAllNotificationsReadResponse(int UpdatedCount);
 

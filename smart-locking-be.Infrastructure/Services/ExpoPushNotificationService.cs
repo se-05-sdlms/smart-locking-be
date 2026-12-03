@@ -183,7 +183,7 @@ public sealed class ExpoPushNotificationService(
         {
             await realtimeNotifier.PublishToUserAsync(notification.UserId, new RealtimeEvent(
                 notification.Type,
-                notification.ParcelId ?? notification.ReturnRequestId ?? notification.DeliveryRequestId ?? notification.IncidentId,
+                notification.ParcelId ?? notification.ReturnRequestId ?? notification.DeliveryRequestId ?? notification.IncidentId ?? notification.LockerId,
                 null,
                 "Updated",
                 notification.Message,
@@ -221,7 +221,8 @@ public sealed class ExpoPushNotificationService(
                 deliveryRequestId = notification.DeliveryRequestId,
                 returnRequestId = notification.ReturnRequestId,
                 parcelId = notification.ParcelId,
-                incidentId = notification.IncidentId
+                incidentId = notification.IncidentId,
+                lockerId = notification.LockerId
             }
         });
 
@@ -329,6 +330,57 @@ public sealed class ExpoPushNotificationService(
         Notification push = CreateNotification(
             residentUserId, deliveryRequestId, null, parcelId, type,
             NotificationChannel.Push, title, message, NotificationDeliveryStatus.Pending, now);
+        dbContext.Notifications.AddRange(inApp, push);
+        return push.Id;
+    }
+
+    public Guid EnqueueProactiveEarlyPickupSuggestion(
+        Guid residentUserId,
+        Guid deliveryRequestId,
+        Guid parcelId,
+        string message)
+    {
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        const string type = "ProactiveEarlyPickupSuggestion";
+        const string title = "Gợi ý lấy bưu kiện sớm";
+
+        Notification inApp = CreateNotification(
+            residentUserId, deliveryRequestId, null, parcelId, type,
+            NotificationChannel.InApp, title, message, NotificationDeliveryStatus.Sent, now);
+        inApp.SentAt = now;
+        Notification push = CreateNotification(
+            residentUserId, deliveryRequestId, null, parcelId, type,
+            NotificationChannel.Push, title, message, NotificationDeliveryStatus.Pending, now);
+        dbContext.Notifications.AddRange(inApp, push);
+        return push.Id;
+    }
+
+    public Guid EnqueueOperatorCapacityAlert(
+        Guid operatorUserId,
+        Guid lockerId,
+        string lockerCode,
+        int targetCompartmentsToFree,
+        DateTimeOffset? deadlineAt,
+        string? note = null)
+    {
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        const string type = "CapacityActionAssigned";
+        string title = $"Cảnh báo tủ {lockerCode} sắp đầy";
+        string deadlineSegment = deadlineAt.HasValue
+            ? $" trước {ParcelTimeline.ToVietnamTime(deadlineAt.Value):HH:mm dd/MM}"
+            : " ngay";
+        string trimmedNote = string.IsNullOrWhiteSpace(note) ? string.Empty : $" Ghi chú: {note.Trim()}";
+        string message = $"Tủ {lockerCode} cần kiểm tra và giải phóng khoảng {targetCompartmentsToFree} ngăn{deadlineSegment}.{trimmedNote}";
+
+        Notification inApp = CreateNotification(
+            operatorUserId, null, null, null, type,
+            NotificationChannel.InApp, title, message, NotificationDeliveryStatus.Sent, now);
+        inApp.SentAt = now;
+        Notification push = CreateNotification(
+            operatorUserId, null, null, null, type,
+            NotificationChannel.Push, title, message, NotificationDeliveryStatus.Pending, now);
+        inApp.LockerId = lockerId;
+        push.LockerId = lockerId;
         dbContext.Notifications.AddRange(inApp, push);
         return push.Id;
     }

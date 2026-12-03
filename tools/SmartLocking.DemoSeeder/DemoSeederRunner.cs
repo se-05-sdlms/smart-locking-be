@@ -12,7 +12,7 @@ internal static class DemoSeederRunner
         await db.Database.OpenConnectionAsync();
         var tables = db.Model.GetEntityTypes().Select(e => e.GetTableName()!).Distinct().Order().ToArray();
         bool createdDataset = false;
-        if (tables.Length != 41) throw new Exception($"Expected 41 project tables, found {tables.Length}; review the dataset.");
+        if (tables.Length != 42) throw new Exception($"Expected 42 project tables, found {tables.Length}; review the dataset.");
         if (args.Length != 1 || args[0] is not ("--verify" or "--dry-run" or "--apply"))
             throw new ArgumentException("Use --verify, --dry-run (rollback), or --apply (commit).");
         if (args[0] != "--verify")

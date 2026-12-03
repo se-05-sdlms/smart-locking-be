@@ -25,14 +25,37 @@ public sealed class EmergencyUnlockService(
         LockerCompartment compartment = await dbContext.LockerCompartments.SingleOrDefaultAsync(
             item => item.Id == request.CompartmentId && item.LockerId == request.LockerId,
             cancellationToken) ?? throw new NotFoundException(LockerErrorCodes.InvalidCompartment, "Locker compartment not found.");
-        if (request.IncidentId.HasValue && !await dbContext.Incidents.AnyAsync(incident =>
-            incident.Id == request.IncidentId &&
-            incident.LockerId == request.LockerId &&
-            incident.LockerCompartmentId == request.CompartmentId,
-            cancellationToken))
-            throw new BadRequestException(IncidentErrorCodes.InvalidLink, "Incident does not match the locker or compartment being opened.");
-        await using var unlockTransaction = await EmergencyUnlockLock.AcquireAsync(dbContext, compartment.Id, cancellationToken);
+
         DateTimeOffset now = timeProvider.GetUtcNow();
+        await using var unlockTx = dbContext.Database.IsRelational() && dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        await EmergencyUnlockLock.TryAcquireCommandSlotAsync(dbContext, compartment.Id, cancellationToken);
+
+        await EnsureAccessAsync(userId, role, request.LockerId, cancellationToken);
+        Incident? linked = null;
+        if (request.IncidentId.HasValue)
+        {
+            linked = await dbContext.Incidents.SingleOrDefaultAsync(
+                incident => incident.Id == request.IncidentId.Value &&
+                            incident.LockerId == request.LockerId &&
+                            incident.LockerCompartmentId == request.CompartmentId,
+                cancellationToken)
+                ?? throw new BadRequestException(IncidentErrorCodes.InvalidLink, "Incident does not match the locker or compartment being opened.");
+            if (dbContext.Database.IsRelational())
+            {
+                await dbContext.Entry(linked).ReloadAsync(cancellationToken);
+            }
+            if (linked.Status == IncidentStatus.Resolved)
+            {
+                throw new ConflictException(IncidentErrorCodes.InvalidState, "Resolved incidents cannot trigger emergency unlock.");
+            }
+            if (linked.Status == IncidentStatus.Escalated && role != nameof(UserRole.Administrator))
+            {
+                throw new ForbiddenException(IncidentErrorCodes.AccessDenied, "Escalated incidents can only be handled by an administrator.");
+            }
+        }
+
         EmergencyUnlock entity = new()
         {
             Id = Guid.NewGuid(),
@@ -54,6 +77,72 @@ public sealed class EmergencyUnlockService(
             : EmergencyUnlockResult.Failed;
         entity.CompletedAt = timeProvider.GetUtcNow();
 
+        if (linked is not null)
+        {
+            await LockerAvailability.LockScopeAsync(dbContext, request.LockerId, cancellationToken);
+            if (dbContext.Database.IsRelational())
+            {
+                await dbContext.Entry(linked).ReloadAsync(cancellationToken);
+            }
+            if (linked.Status != IncidentStatus.Resolved && linked.Status != IncidentStatus.Escalated)
+            {
+                IncidentStatus prevStatus = linked.Status;
+                if (linked.Status == IncidentStatus.Open)
+                {
+                    linked.Status = IncidentStatus.Investigating;
+                }
+                linked.AcknowledgedAt ??= now;
+                linked.UpdatedAt = now;
+
+                if (entity.Result == EmergencyUnlockResult.Succeeded)
+                {
+                    if (linked.WorkflowStage is IncidentWorkflowStage.Submitted or IncidentWorkflowStage.Acknowledged)
+                    {
+                        linked.WorkflowStage = IncidentWorkflowStage.RemoteTroubleshooting;
+                    }
+                    dbContext.IncidentActions.Add(new IncidentAction
+                    {
+                        Id = Guid.NewGuid(),
+                        IncidentId = linked.Id,
+                        ActionByUserId = userId,
+                        ActionType = "EmergencyUnlockAttempted",
+                        FromStatus = prevStatus != linked.Status ? prevStatus : null,
+                        ToStatus = prevStatus != linked.Status ? linked.Status : null,
+                        Notes = $"Đã gửi lệnh mở khóa khẩn cấp ngăn {compartment.Code} từ xa (Thành công).",
+                        CreatedAt = now,
+                        IsPublic = true
+                    });
+                }
+                else
+                {
+                    linked.RequiresSiteVisit = true;
+                    Locker locker = await dbContext.Lockers.SingleAsync(l => l.Id == request.LockerId, cancellationToken);
+                    List<Guid> pushIds = [];
+                    await IncidentService.AttachOrCreateDispatchCoreAsync(
+                        dbContext,
+                        linked,
+                        locker,
+                        now,
+                        pushIds,
+                        notifyReporter: false,
+                        cancellationToken);
+
+                    dbContext.IncidentActions.Add(new IncidentAction
+                    {
+                        Id = Guid.NewGuid(),
+                        IncidentId = linked.Id,
+                        ActionByUserId = userId,
+                        ActionType = "SiteVisitAutoQueued",
+                        FromStatus = prevStatus != linked.Status ? prevStatus : null,
+                        ToStatus = prevStatus != linked.Status ? linked.Status : null,
+                        Notes = $"Mở khóa khẩn cấp ngăn {compartment.Code} từ xa không thành công. Hệ thống đã chuyển sự cố vào hàng đợi tới tủ.",
+                        CreatedAt = now,
+                        IsPublic = true
+                    });
+                }
+            }
+        }
+
         dbContext.AuditLogs.Add(new AuditLog
         {
             Id = Guid.NewGuid(),
@@ -68,7 +157,7 @@ public sealed class EmergencyUnlockService(
             OccurredAt = now
         });
         await dbContext.SaveChangesAsync(cancellationToken);
-        if (unlockTransaction is not null) await unlockTransaction.CommitAsync(cancellationToken);
+        if (unlockTx is not null) await unlockTx.CommitAsync(cancellationToken);
         return new EmergencyUnlockResponse(entity.Id, entity.Result, compartment.Code, entity.RequestedAt);
     }
 
