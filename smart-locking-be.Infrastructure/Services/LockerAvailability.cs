@@ -18,7 +18,11 @@ internal static class LockerAvailability
             (item.Status == MaintenanceStatus.Closed && item.Incident != null && item.Incident.Status != IncidentStatus.Resolved));
 
     public static IQueryable<Incident> BlockingEquipmentIncidents(this ApplicationDbContext dbContext) =>
-        dbContext.Incidents.Where(item => item.Status != IncidentStatus.Resolved &&
+        dbContext.Incidents.Where(item =>
+            item.Status != IncidentStatus.Resolved &&
+            item.Source != IncidentSource.Resident &&
+            item.Source != IncidentSource.Shipper &&
+            item.Source != IncidentSource.Guest &&
             (item.Type.ToLower() == "locker" || item.Type.ToLower() == "compartment"));
 
     public static IQueryable<Locker> OperationalLockers(this ApplicationDbContext dbContext)
@@ -27,7 +31,9 @@ internal static class LockerAvailability
         IQueryable<Incident> incidents = dbContext.BlockingEquipmentIncidents();
         return dbContext.Lockers.Where(locker => locker.OperationalStatus == LockerOperationalStatus.Operational &&
             !maintenance.Any(item => item.LockerId == locker.Id && item.LockerCompartmentId == null) &&
-            !incidents.Any(item => item.LockerId == locker.Id && item.LockerCompartmentId == null));
+            !incidents.Any(item => item.LockerId == locker.Id &&
+                item.LockerCompartmentId == null &&
+                item.Type.ToLower() == "locker"));
     }
 
     public static IQueryable<LockerCompartment> OperationalCompartments(this ApplicationDbContext dbContext)

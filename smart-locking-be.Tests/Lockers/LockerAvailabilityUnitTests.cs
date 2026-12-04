@@ -228,8 +228,8 @@ public sealed class LockerAvailabilityUnitTests
     [Theory]
     [InlineData("locker", IncidentStatus.Open)]
     [InlineData("LOCKER", IncidentStatus.Investigating)]
-    [InlineData("compartment", IncidentStatus.Escalated)]
-    public async Task OperationalLockers_WhenLockerHasUnresolvedEquipmentIncident_ExcludesLocker(string type, IncidentStatus status)
+    [InlineData("locker", IncidentStatus.Escalated)]
+    public async Task OperationalLockers_WhenLockerHasUnresolvedSystemEquipmentIncident_ExcludesLocker(string type, IncidentStatus status)
     {
         await using var db = CreateDbContext();
         var locker = CreateLocker();
@@ -240,6 +240,7 @@ public sealed class LockerAvailabilityUnitTests
             Id = Guid.NewGuid(),
             LockerId = locker.Id,
             LockerCompartmentId = null,
+            Source = IncidentSource.System,
             Type = type,
             Status = status,
             Title = "Equipment failure"
@@ -250,6 +251,46 @@ public sealed class LockerAvailabilityUnitTests
         var result = await db.OperationalLockers().ToListAsync();
 
         Assert.Empty(result);
+    }
+
+    [Theory]
+    [InlineData(IncidentSource.Resident, "locker", IncidentStatus.Open)]
+    [InlineData(IncidentSource.Resident, "compartment", IncidentStatus.Open)]
+    [InlineData(IncidentSource.Shipper, "locker", IncidentStatus.Investigating)]
+    [InlineData(IncidentSource.Shipper, "compartment", IncidentStatus.Escalated)]
+    [InlineData(IncidentSource.Guest, "locker", IncidentStatus.Open)]
+    [InlineData(IncidentSource.Guest, "compartment", IncidentStatus.Open)]
+    [InlineData(IncidentSource.System, "compartment", IncidentStatus.Open)]
+    public async Task OperationalLockers_WhenReportIsFromUserOrUnscopedCompartment_DoesNotBlockLocker(
+        IncidentSource source,
+        string type,
+        IncidentStatus status)
+    {
+        await using var db = CreateDbContext();
+        var locker = CreateLocker();
+        var compartment = CreateCompartment(locker);
+        db.AddRange(locker, compartment);
+
+        var incident = new Incident
+        {
+            Id = Guid.NewGuid(),
+            LockerId = locker.Id,
+            LockerCompartmentId = null,
+            Source = source,
+            Type = type,
+            Status = status,
+            Title = "User reported issue"
+        };
+        db.Incidents.Add(incident);
+        await db.SaveChangesAsync();
+
+        var lockers = await db.OperationalLockers().ToListAsync();
+        var compartments = await db.OperationalCompartments().ToListAsync();
+
+        Assert.Single(lockers);
+        Assert.Equal(locker.Id, lockers[0].Id);
+        Assert.Single(compartments);
+        Assert.Equal(compartment.Id, compartments[0].Id);
     }
 
     [Fact]
@@ -473,6 +514,7 @@ public sealed class LockerAvailabilityUnitTests
             Id = Guid.NewGuid(),
             LockerId = locker.Id,
             LockerCompartmentId = compartment.Id,
+            Source = IncidentSource.System,
             Type = "compartment",
             Status = IncidentStatus.Open,
             Title = "Sensor damaged"
@@ -589,18 +631,24 @@ public sealed class LockerAvailabilityUnitTests
         var locker = CreateLocker();
         db.Lockers.Add(locker);
 
-        var openLocker = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Type = "locker", Status = IncidentStatus.Open };
-        var openComp = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Type = "compartment", Status = IncidentStatus.Open };
-        var resolvedLocker = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Type = "locker", Status = IncidentStatus.Resolved };
-        var otherType = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Type = "software", Status = IncidentStatus.Open };
+        var openLocker = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Source = IncidentSource.System, Type = "locker", Status = IncidentStatus.Open };
+        var openComp = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Source = IncidentSource.System, Type = "compartment", Status = IncidentStatus.Open };
+        var residentLocker = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Source = IncidentSource.Resident, Type = "locker", Status = IncidentStatus.Open };
+        var shipperComp = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Source = IncidentSource.Shipper, Type = "compartment", Status = IncidentStatus.Open };
+        var guestLocker = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Source = IncidentSource.Guest, Type = "locker", Status = IncidentStatus.Open };
+        var resolvedLocker = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Source = IncidentSource.System, Type = "locker", Status = IncidentStatus.Resolved };
+        var otherType = new Incident { Id = Guid.NewGuid(), LockerId = locker.Id, Source = IncidentSource.System, Type = "software", Status = IncidentStatus.Open };
 
-        db.Incidents.AddRange(openLocker, openComp, resolvedLocker, otherType);
+        db.Incidents.AddRange(openLocker, openComp, residentLocker, shipperComp, guestLocker, resolvedLocker, otherType);
         await db.SaveChangesAsync();
 
         var blocking = await db.BlockingEquipmentIncidents().Select(i => i.Id).ToListAsync();
 
         Assert.Contains(openLocker.Id, blocking);
         Assert.Contains(openComp.Id, blocking);
+        Assert.DoesNotContain(residentLocker.Id, blocking);
+        Assert.DoesNotContain(shipperComp.Id, blocking);
+        Assert.DoesNotContain(guestLocker.Id, blocking);
         Assert.DoesNotContain(resolvedLocker.Id, blocking);
         Assert.DoesNotContain(otherType.Id, blocking);
     }
