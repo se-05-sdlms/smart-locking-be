@@ -1,4 +1,6 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using MQTTnet;
 using MQTTnet.Protocol;
 using smart_locking_be.Application.DTOs.Lockers;
@@ -6,7 +8,10 @@ using smart_locking_be.Application.Interfaces.Services;
 
 namespace smart_locking_be.Infrastructure.Services;
 
-public sealed class MqttLockerCommandDispatcher(IConfiguration configuration) : ILockerCommandDispatcher
+public sealed class MqttLockerCommandDispatcher(
+    IConfiguration configuration,
+    IServiceScopeFactory serviceScopeFactory,
+    ILogger<MqttLockerCommandDispatcher> logger) : ILockerCommandDispatcher
 {
     public async Task DispatchUnlockAsync(
         LockerUnlockCommand command,
@@ -14,6 +19,26 @@ public sealed class MqttLockerCommandDispatcher(IConfiguration configuration) : 
     {
         if (bool.TryParse(configuration["Mqtt:Simulate"], out bool simulate) && simulate)
         {
+            var simulator = new MqttLockerListenerService(configuration, serviceScopeFactory,
+                serviceScopeFactory.CreateScope().ServiceProvider.GetRequiredService<ILogger<MqttLockerListenerService>>());
+            string topic = $"lockers/{command.DeviceIdentifier}/doors/{command.HardwareChannel}/status";
+            logger.LogInformation("[SIMULATOR] Scheduled OPEN -> CLOSED for {Topic}", topic);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(300), CancellationToken.None);
+                    logger.LogInformation("[SIMULATOR] Opening {Topic}", topic);
+                    await simulator.HandleMessageAsync(topic, "OPEN", CancellationToken.None);
+                    await Task.Delay(TimeSpan.FromMilliseconds(3500), CancellationToken.None);
+                    logger.LogInformation("[SIMULATOR] Auto-closing {Topic}", topic);
+                    await simulator.HandleMessageAsync(topic, "CLOSED", CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "[SIMULATOR] Failed simulated cycle for {Topic}", topic);
+                }
+            }, CancellationToken.None);
             return;
         }
 

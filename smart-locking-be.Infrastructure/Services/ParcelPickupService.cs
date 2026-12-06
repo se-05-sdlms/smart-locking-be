@@ -18,7 +18,8 @@ public sealed class ParcelPickupService(
         Guid parcelId,
         string? ipAddress,
         string? deviceContext,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? scannedLockerCode = null)
     {
         Parcel parcel = await dbContext.Parcels
             .Include(item => item.OverdueCharge)
@@ -52,6 +53,11 @@ public sealed class ParcelPickupService(
         if (!parcel.DeliveryRequest.AllocatedCompartmentId.HasValue)
         {
             throw new ConflictException(ParcelErrorCodes.InvalidState, "Parcel has no allocated locker compartment.");
+        }
+        if (!string.IsNullOrWhiteSpace(scannedLockerCode) &&
+            !string.Equals(scannedLockerCode.Trim(), parcel.DeliveryRequest.Locker.Code, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ConflictException("locker/qr_mismatch", $"Mã QR không khớp. Vui lòng quét đúng mã QR của tủ {parcel.DeliveryRequest.Locker.Code}.");
         }
 
         OpenLockerResponse access = await lockerAccessService.OpenAsync(new OpenLockerRequest(

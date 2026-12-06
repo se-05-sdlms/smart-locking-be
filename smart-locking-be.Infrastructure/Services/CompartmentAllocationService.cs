@@ -17,7 +17,8 @@ public sealed class CompartmentAllocationService(
         Guid? deliveryRequestId,
         Guid? returnRequestId,
         DateTimeOffset expiresAt,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Guid? assignedResidentProfileId = null)
     {
         ValidateOperation(deliveryRequestId, returnRequestId);
         DateTimeOffset now = timeProvider.GetUtcNow();
@@ -30,7 +31,8 @@ public sealed class CompartmentAllocationService(
             .Where(item => item.LockerId == lockerId &&
                            item.Locker.OperationalStatus == LockerOperationalStatus.Operational &&
                            item.OperationalStatus == LockerCompartmentOperationalStatus.Operational &&
-                           item.DoorStatus == DoorStatus.Closed)
+                           item.DoorStatus == DoorStatus.Closed &&
+                           (!assignedResidentProfileId.HasValue || item.AssignedResidentProfileId == assignedResidentProfileId.Value))
             .Where(item => !dbContext.CompartmentReservations.Any(reservation =>
                 reservation.LockerCompartmentId == item.Id &&
                 reservation.ReleasedAt == null &&

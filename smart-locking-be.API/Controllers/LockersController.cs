@@ -10,8 +10,18 @@ namespace smart_locking_be.API.Controllers;
 [ApiController]
 [Route("api/[controller]")]
 [Authorize(Roles = "Administrator,LockerOperator")]
-public class LockersController(ILockerService lockerService) : ControllerBase
+public class LockersController(ILockerService lockerService, IResidentSubscriptionService subscriptionService) : ControllerBase
 {
+    /// <summary>Kiểm tra số ngăn trống và các gói khả dụng theo từng tủ.</summary>
+    [HttpGet("{lockerId:guid}/subscription-options")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GetSubscriptionOptions(Guid lockerId, CancellationToken cancellationToken)
+    {
+        Guid? userId = User.Identity?.IsAuthenticated == true && Guid.TryParse(User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? User.FindFirst("sub")?.Value, out Guid parsed)
+            ? parsed
+            : null;
+        return Ok(await subscriptionService.GetLockerSubscriptionOptionsAsync(userId, lockerId, cancellationToken));
+    }
     /// <summary>Thông tin locker tối thiểu cho Guest Web từ mã trên QR.</summary>
     [HttpGet("public/by-code/{code}")]
     [AllowAnonymous]

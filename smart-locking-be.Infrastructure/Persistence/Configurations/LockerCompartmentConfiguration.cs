@@ -19,6 +19,14 @@ public sealed class LockerCompartmentConfiguration() : BaseConfiguration<LockerC
             .HasForeignKey(entity => entity.LockerId)
             .OnDelete(DeleteBehavior.Restrict);
 
+        builder.HasOne(entity => entity.AssignedResidentProfile)
+            .WithMany(profile => profile.AssignedCompartments)
+            .HasForeignKey(entity => entity.AssignedResidentProfileId)
+            .OnDelete(DeleteBehavior.SetNull);
+
+        builder.HasIndex(entity => entity.AssignedResidentProfileId)
+            .HasDatabaseName("IX_LockerCompartment_AssignedResidentProfileId");
+
         builder.HasIndex(entity => new { entity.LockerId, entity.Code })
             .HasDatabaseName("UX_LockerCompartment_LockerId_Code")
             .IsUnique();
