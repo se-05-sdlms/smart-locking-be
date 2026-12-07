@@ -43,15 +43,19 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
         }
         else
         {
-            if (request.LockerId is null || request.LockerId == Guid.Empty)
-                throw BadRequestException.For("lockerId", "Vui lòng chọn tủ cố định để đăng ký gói.");
-            targetLockerId = request.LockerId.Value;
+            targetLockerId = request.LockerId.HasValue && request.LockerId.Value != Guid.Empty
+                ? request.LockerId.Value
+                : resident.RegisteredLockerId ?? throw BadRequestException.For("lockerId", "Vui lòng chọn tủ cố định để đăng ký gói.");
 
-            bool hasActiveItems = await db.Parcels.AsNoTracking()
-                .AnyAsync(p => p.DeliveryRequest.ResidentProfileId == resident.Id && (p.Status == ParcelStatus.Stored || p.Status == ParcelStatus.Overdue), cancellationToken)
+            bool hasActiveItemsOnOtherLocker = await db.Parcels.AsNoTracking()
+                .AnyAsync(p => p.DeliveryRequest.ResidentProfileId == resident.Id &&
+                               p.DeliveryRequest.LockerId != targetLockerId &&
+                               (p.Status == ParcelStatus.Stored || p.Status == ParcelStatus.Overdue), cancellationToken)
                 || await db.ReturnRequests.AsNoTracking()
-                .AnyAsync(r => r.ResidentProfileId == resident.Id && (r.Status == ReturnRequestStatus.Allocated || r.Status == ReturnRequestStatus.Deposited), cancellationToken);
-            if (hasActiveItems && resident.RegisteredLockerId.HasValue && resident.RegisteredLockerId.Value != targetLockerId)
+                .AnyAsync(r => r.ResidentProfileId == resident.Id &&
+                               r.LockerId != targetLockerId &&
+                               (r.Status == ReturnRequestStatus.Allocated || r.Status == ReturnRequestStatus.Deposited), cancellationToken);
+            if (hasActiveItemsOnOtherLocker)
             {
                 throw new ConflictException("subscription/active_items_in_locker",
                     "Bạn vẫn còn đồ trong ngăn tủ cũ. Vui lòng lấy hết đồ trước khi đổi sang tủ khác.");
@@ -64,13 +68,21 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             int availableCompartments = await db.LockerCompartments.AsNoTracking()
                 .CountAsync(c => c.LockerId == targetLockerId &&
                                  c.OperationalStatus == LockerCompartmentOperationalStatus.Operational &&
-                                 c.AssignedResidentProfileId == null, cancellationToken);
-            if (availableCompartments < plan.MaxActiveParcels)
+                                 (c.AssignedResidentProfileId == null || c.AssignedResidentProfileId == resident.Id), cancellationToken);
+            DateTimeOffset pendingCutoff = now.AddMinutes(-15);
+            int pendingReservedSlots = await db.ResidentSubscriptions.AsNoTracking()
+                .Where(s => s.TargetLockerId == targetLockerId &&
+                            s.ResidentProfileId != resident.Id &&
+                            s.Status == SubscriptionStatus.PendingPayment &&
+                            s.CreatedAt >= pendingCutoff)
+                .SumAsync(s => (int?)(s.MaxActiveParcelsSnapshot ?? 1), cancellationToken) ?? 0;
+            int netAvailable = Math.Max(0, availableCompartments - pendingReservedSlots);
+            if (netAvailable < plan.MaxActiveParcels)
             {
                 throw new ConflictException("subscription/insufficient_compartments",
-                    availableCompartments == 0
+                    netAvailable == 0
                         ? "Tủ này đã hết ngăn trống. Vui lòng chọn tủ khác."
-                        : $"Tủ này chỉ còn {availableCompartments} ngăn trống, không đủ cho gói {plan.MaxActiveParcels} ngăn.");
+                        : $"Tủ này chỉ còn {netAvailable} ngăn trống, không đủ cho gói {plan.MaxActiveParcels} ngăn.");
             }
         }
 
@@ -130,6 +142,9 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
         var active = await db.ResidentSubscriptions.AsNoTracking()
             .Where(s => s.ResidentProfileId == residentId && s.Status == SubscriptionStatus.Active && s.EndDate > now)
             .Select(s => new { s.SubscriptionPlanId, s.EndDate }).ToListAsync(cancellationToken);
+        // Free periods must not be farmed: one running or queued period per free plan.
+        if (active.Any(s => s.SubscriptionPlanId == plan.Id))
+            throw new ConflictException(SubscriptionErrorCodes.AlreadyExists, "Gói miễn phí này đang hoạt động.");
 
         DateTimeOffset start = active.Count > 0 ? active.Max(s => s.EndDate) : now;
         var subscription = new ResidentSubscription
@@ -256,9 +271,11 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
 
         var options = plans.Select(p =>
         {
-            bool isRenewal = currentActivePlanId.HasValue && currentActivePlanId.Value == p.Id && registeredLockerId == lockerId;
+            bool isSameActiveFree = currentActivePlanId.HasValue && currentActivePlanId.Value == p.Id && p.Price == 0;
+            bool isRenewal = currentActivePlanId.HasValue && currentActivePlanId.Value == p.Id && registeredLockerId == lockerId && p.Price > 0;
             bool isEligible = isRenewal || (!currentActivePlanId.HasValue && availableCompartments >= p.MaxActiveParcels);
             string? reason = isEligible ? null :
+                isSameActiveFree ? "Gói miễn phí này đang hoạt động." :
                 currentActivePlanId.HasValue ? "Bạn đang có gói hoạt động, chỉ có thể gia hạn cùng gói tại tủ hiện tại." :
                 availableCompartments == 0 ? "Tủ đã hết ngăn trống." :
                 $"Tủ chỉ còn {availableCompartments} ngăn trống.";
@@ -309,22 +326,70 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
 
     private async Task AssignFixedCompartmentsAsync(Guid residentId, Guid targetLockerId, int count, DateTimeOffset now, CancellationToken cancellationToken)
     {
+        if (db.Database.IsRelational())
+        {
+            await LockerAvailability.LockScopeAsync(db, targetLockerId, cancellationToken);
+        }
+
         var resident = await db.ResidentProfiles.SingleAsync(r => r.Id == residentId, cancellationToken);
         resident.RegisteredLockerId = targetLockerId;
         resident.UpdatedAt = now;
 
         var existingAssigned = await db.LockerCompartments
             .Where(c => c.AssignedResidentProfileId == residentId)
+            .OrderBy(c => c.Code)
             .ToListAsync(cancellationToken);
-        if (existingAssigned.Any(c => c.LockerId == targetLockerId) && existingAssigned.Count >= count)
+
+        var occupiedIds = new HashSet<Guid>();
+        if (existingAssigned.Count > 0)
         {
+            var existingIds = existingAssigned.Select(c => c.Id).ToArray();
+            var parcelCompIds = await db.Parcels.AsNoTracking()
+                .Where(p => p.DeliveryRequest.AllocatedCompartmentId != null &&
+                            existingIds.Contains(p.DeliveryRequest.AllocatedCompartmentId.Value) &&
+                            (p.Status == ParcelStatus.Stored || p.Status == ParcelStatus.Overdue))
+                .Select(p => p.DeliveryRequest.AllocatedCompartmentId!.Value)
+                .ToListAsync(cancellationToken);
+            var returnCompIds = await db.ReturnRequests.AsNoTracking()
+                .Where(r => r.AllocatedCompartmentId != null &&
+                            existingIds.Contains(r.AllocatedCompartmentId.Value) &&
+                            (r.Status == ReturnRequestStatus.Allocated || r.Status == ReturnRequestStatus.Deposited))
+                .Select(r => r.AllocatedCompartmentId!.Value)
+                .ToListAsync(cancellationToken);
+            foreach (var id in parcelCompIds) occupiedIds.Add(id);
+            foreach (var id in returnCompIds) occupiedIds.Add(id);
+        }
+
+        // Unassign empty compartments on other lockers or non-operational compartments on target locker.
+        var keptOnTarget = new List<LockerCompartment>();
+        foreach (var comp in existingAssigned)
+        {
+            if (comp.LockerId == targetLockerId && comp.OperationalStatus == LockerCompartmentOperationalStatus.Operational)
+            {
+                keptOnTarget.Add(comp);
+            }
+            else if (!occupiedIds.Contains(comp.Id))
+            {
+                comp.AssignedResidentProfileId = null;
+                comp.UpdatedAt = now;
+            }
+        }
+
+        // If downgrading (e.g., 2 -> 1), release excess empty compartments on target locker.
+        if (keptOnTarget.Count > count)
+        {
+            int toRelease = keptOnTarget.Count - count;
+            foreach (var comp in keptOnTarget.Where(c => !occupiedIds.Contains(c.Id)).Take(toRelease).ToList())
+            {
+                comp.AssignedResidentProfileId = null;
+                comp.UpdatedAt = now;
+                keptOnTarget.Remove(comp);
+            }
             return;
         }
-        foreach (var old in existingAssigned)
-        {
-            old.AssignedResidentProfileId = null;
-            old.UpdatedAt = now;
-        }
+
+        int needed = count - keptOnTarget.Count;
+        if (needed <= 0) return;
 
         var available = await db.LockerCompartments
             .Where(c => c.LockerId == targetLockerId &&
@@ -332,12 +397,12 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
                         c.AssignedResidentProfileId == null)
             .OrderBy(c => c.Code)
             .ToListAsync(cancellationToken);
-        if (available.Count < count)
+        if (available.Count < needed)
         {
             throw new ConflictException("subscription/insufficient_compartments",
                 $"Tủ chỉ còn {available.Count} ngăn trống, không đủ để cấp {count} ngăn cố định.");
         }
-        foreach (var comp in available.OrderBy(_ => Random.Shared.Next()).Take(count))
+        foreach (var comp in available.OrderBy(_ => Random.Shared.Next()).Take(needed))
         {
             comp.AssignedResidentProfileId = residentId;
             comp.UpdatedAt = now;

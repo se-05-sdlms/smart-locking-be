@@ -72,12 +72,16 @@ public sealed class AuthService(
             throw new ConflictException(AuthErrorCodes.UserAlreadyExists, "User already exists.");
         }
 
-        Locker locker = await dbContext.Lockers.SingleOrDefaultAsync(
-            candidate => candidate.Id == request.RegisteredLockerId,
-            cancellationToken) ?? throw new NotFoundException(LockerErrorCodes.NotFound, "Registered locker not found.");
-        if (!await dbContext.OperationalLockers().AnyAsync(candidate => candidate.Id == locker.Id, cancellationToken))
+        Locker? locker = null;
+        if (request.RegisteredLockerId.HasValue)
         {
-            throw new ConflictException(LockerErrorCodes.NotOperational, "Registered locker is not operational.");
+            locker = await dbContext.Lockers.SingleOrDefaultAsync(
+                candidate => candidate.Id == request.RegisteredLockerId.Value,
+                cancellationToken) ?? throw new NotFoundException(LockerErrorCodes.NotFound, "Registered locker not found.");
+            if (!await dbContext.OperationalLockers().AnyAsync(candidate => candidate.Id == locker.Id, cancellationToken))
+            {
+                throw new ConflictException(LockerErrorCodes.NotOperational, "Registered locker is not operational.");
+            }
         }
 
         // Chỉ lấy mặc định của policy đang active khi tạo resident; không ghi đè lựa chọn của resident đã có.
@@ -90,9 +94,12 @@ public sealed class AuthService(
             ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
             : null;
 
-        await LockerAvailability.LockScopeAsync(dbContext, locker.Id, cancellationToken);
-        if (!await dbContext.OperationalLockers().AnyAsync(candidate => candidate.Id == locker.Id, cancellationToken))
-            throw new ConflictException(LockerErrorCodes.NotOperational, "Registered locker is not operational.");
+        if (locker is not null)
+        {
+            await LockerAvailability.LockScopeAsync(dbContext, locker.Id, cancellationToken);
+            if (!await dbContext.OperationalLockers().AnyAsync(candidate => candidate.Id == locker.Id, cancellationToken))
+                throw new ConflictException(LockerErrorCodes.NotOperational, "Registered locker is not operational.");
+        }
 
         try
         {
@@ -133,7 +140,7 @@ public sealed class AuthService(
         {
             Id = Guid.NewGuid(),
             UserId = user.Id,
-            RegisteredLockerId = locker.Id,
+            RegisteredLockerId = locker?.Id,
             FullName = fullName,
             DeliveryApprovalMode = defaultApprovalMode,
             FaceRecognitionEnabled = false,

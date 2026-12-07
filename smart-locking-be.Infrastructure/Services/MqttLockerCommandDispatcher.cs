@@ -11,7 +11,8 @@ namespace smart_locking_be.Infrastructure.Services;
 public sealed class MqttLockerCommandDispatcher(
     IConfiguration configuration,
     IServiceScopeFactory serviceScopeFactory,
-    ILogger<MqttLockerCommandDispatcher> logger) : ILockerCommandDispatcher
+    ILogger<MqttLockerCommandDispatcher> logger,
+    ILoggerFactory loggerFactory) : ILockerCommandDispatcher
 {
     public async Task DispatchUnlockAsync(
         LockerUnlockCommand command,
@@ -20,7 +21,7 @@ public sealed class MqttLockerCommandDispatcher(
         if (bool.TryParse(configuration["Mqtt:Simulate"], out bool simulate) && simulate)
         {
             var simulator = new MqttLockerListenerService(configuration, serviceScopeFactory,
-                serviceScopeFactory.CreateScope().ServiceProvider.GetRequiredService<ILogger<MqttLockerListenerService>>());
+                loggerFactory.CreateLogger<MqttLockerListenerService>());
             string topic = $"lockers/{command.DeviceIdentifier}/doors/{command.HardwareChannel}/status";
             logger.LogInformation("[SIMULATOR] Scheduled OPEN -> CLOSED for {Topic}", topic);
             _ = Task.Run(async () =>

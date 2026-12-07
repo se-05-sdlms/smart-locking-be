@@ -33,13 +33,17 @@ public sealed class ReturnNotePostgresTests : IAsyncLifetime
         await using var db = Context();
         await db.Database.MigrateAsync();
         var locker = new Locker { Id = lockerId, Code = "RETURN-NOTE", DeviceIdentifier = "return-note", OperationalStatus = LockerOperationalStatus.Operational };
-        db.AddRange(locker, new ResidentProfile
+        var resident = new ResidentProfile
         {
             Id = Guid.NewGuid(),
             FullName = "Test resident",
             RegisteredLocker = locker,
             User = new User { Id = userId, Email = "return-note@example.test", Role = UserRole.Resident, Status = UserStatus.Active }
-        });
+        };
+        var plan = new SubscriptionPlan { Id = Guid.NewGuid(), Code = "FREE_TEST", Name = "Free Test", Price = 0m, DurationDays = 30, MaxActiveParcels = 1, IsActive = true };
+        db.AddRange(locker, resident, plan,
+            new ResidentSubscription { Id = Guid.NewGuid(), ResidentProfileId = resident.Id, SubscriptionPlanId = plan.Id, TargetLockerId = lockerId, Status = SubscriptionStatus.Active, StartDate = DateTimeOffset.UtcNow.AddDays(-1), EndDate = DateTimeOffset.UtcNow.AddDays(29) },
+            new LockerCompartment { Id = Guid.NewGuid(), LockerId = lockerId, AssignedResidentProfileId = resident.Id, Code = "A01", HardwareCode = "HW-A01", HardwareChannel = 1, OperationalStatus = LockerCompartmentOperationalStatus.Operational, DoorStatus = DoorStatus.Closed });
         await db.SaveChangesAsync();
     }
 

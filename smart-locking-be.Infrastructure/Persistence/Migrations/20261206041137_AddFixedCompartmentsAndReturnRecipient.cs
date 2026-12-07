@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
@@ -68,6 +68,42 @@ namespace smart_locking_be.Infrastructure.Persistence.Migrations
                 principalTable: "User",
                 principalColumn: "Id",
                 onDelete: ReferentialAction.SetNull);
+
+            migrationBuilder.Sql(@"
+DO $$
+DECLARE
+    rec RECORD;
+BEGIN
+    FOR rec IN
+        SELECT rp.""Id"" AS resident_id,
+               rp.""RegisteredLockerId"" AS locker_id,
+               COALESCE(MAX(rs.""MaxActiveParcelsSnapshot""), 1) AS max_slots
+        FROM ""ResidentProfile"" rp
+        INNER JOIN ""ResidentSubscription"" rs
+            ON rs.""ResidentProfileId"" = rp.""Id""
+           AND rs.""Status"" = 'Active'
+           AND rs.""EndDate"" > NOW()
+        WHERE rp.""RegisteredLockerId"" IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM ""LockerCompartment"" lc
+              WHERE lc.""AssignedResidentProfileId"" = rp.""Id""
+          )
+        GROUP BY rp.""Id"", rp.""RegisteredLockerId""
+    LOOP
+        UPDATE ""LockerCompartment""
+        SET ""AssignedResidentProfileId"" = rec.resident_id
+        WHERE ""Id"" IN (
+            SELECT ""Id""
+            FROM ""LockerCompartment""
+            WHERE ""LockerId"" = rec.locker_id
+              AND ""OperationalStatus"" = 'Operational'
+              AND ""AssignedResidentProfileId"" IS NULL
+            ORDER BY ""Code""
+            LIMIT rec.max_slots
+        );
+    END LOOP;
+END $$;
+");
         }
 
         /// <inheritdoc />

@@ -53,7 +53,39 @@ public sealed class ReturnNoteValidationTests
             RegisteredLocker = locker
         };
 
-        db.AddRange(locker, user, resident);
+        var plan = new SubscriptionPlan
+        {
+            Id = Guid.NewGuid(),
+            Code = "FREE_TEST",
+            Name = "Free Test",
+            Price = 0m,
+            DurationDays = 30,
+            MaxActiveParcels = 1,
+            IsActive = true
+        };
+        var subscription = new ResidentSubscription
+        {
+            Id = Guid.NewGuid(),
+            ResidentProfileId = resident.Id,
+            SubscriptionPlanId = plan.Id,
+            TargetLockerId = lockerId,
+            Status = SubscriptionStatus.Active,
+            StartDate = DateTimeOffset.UtcNow.AddDays(-1),
+            EndDate = DateTimeOffset.UtcNow.AddDays(29)
+        };
+        var compartment = new LockerCompartment
+        {
+            Id = Guid.NewGuid(),
+            LockerId = lockerId,
+            AssignedResidentProfileId = resident.Id,
+            Code = "A01",
+            HardwareCode = "HW-A01",
+            HardwareChannel = 1,
+            OperationalStatus = LockerCompartmentOperationalStatus.Operational,
+            DoorStatus = DoorStatus.Closed
+        };
+
+        db.AddRange(locker, user, resident, plan, subscription, compartment);
         db.SaveChanges();
 
         return (userId, locker, resident);

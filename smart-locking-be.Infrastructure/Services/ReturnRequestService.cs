@@ -61,7 +61,8 @@ public sealed class ReturnRequestService(
         string? recipientNameSnapshot = null;
         if (!string.IsNullOrWhiteSpace(request.RecipientPhone))
         {
-            normalizedRecipientPhone = VietnamPhoneNumber.Normalize(request.RecipientPhone);
+            normalizedRecipientPhone = VietnamPhoneNumber.Normalize(request.RecipientPhone)
+                ?? throw BadRequestException.For("recipientPhone", "Số điện thoại người nhận không hợp lệ.");
             var recipient = await dbContext.Users.AsNoTracking()
                 .Include(u => u.ResidentProfile)
                 .Where(u => u.PhoneNumber == normalizedRecipientPhone && u.Status == UserStatus.Active)
@@ -122,7 +123,8 @@ public sealed class ReturnRequestService(
     {
         if (string.IsNullOrWhiteSpace(phone))
             throw BadRequestException.For("phone", "Số điện thoại là bắt buộc.");
-        string normalized = VietnamPhoneNumber.Normalize(phone);
+        string normalized = VietnamPhoneNumber.Normalize(phone)
+            ?? throw BadRequestException.For("phone", "Số điện thoại không hợp lệ.");
         var recipient = await dbContext.Users.AsNoTracking()
             .Include(u => u.ResidentProfile)
             .Where(u => u.PhoneNumber == normalized && u.Status == UserStatus.Active)
@@ -265,9 +267,10 @@ public sealed class ReturnRequestService(
             entity.Cancellation is null
                 ? $"Return parcel is stored in compartment {entity.AllocatedCompartment.Code}. Shipper pickup code: {entity.ReturnCode}."
                 : "Cancellation is pending verification. Do not share the previous pickup code or try to retrieve the parcel yet.");
+        Guid? recipientPushId = null;
         if (entity.RecipientUserId.HasValue && entity.Cancellation is null)
         {
-            pushNotificationService.EnqueueReturnNotification(
+            recipientPushId = pushNotificationService.EnqueueReturnNotification(
                 entity.RecipientUserId.Value, entity.Id, "ReturnIncoming", "Bạn có đồ cần nhận",
                 $"{entity.ResidentProfile.FullName} đã gửi đồ cho bạn tại tủ {entity.Locker.Code} ({entity.Locker.Address}) - ngăn {entity.AllocatedCompartment.Code}.");
         }
@@ -279,12 +282,14 @@ public sealed class ReturnRequestService(
             postCommitActions.Add(async ct =>
             {
                 await pushNotificationService.TrySendAsync(pushId, ct);
+                if (recipientPushId.HasValue) await pushNotificationService.TrySendAsync(recipientPushId.Value, ct);
                 await PublishAsync(entity, ct);
             });
         }
         else
         {
             await pushNotificationService.TrySendAsync(pushId, cancellationToken);
+            if (recipientPushId.HasValue) await pushNotificationService.TrySendAsync(recipientPushId.Value, cancellationToken);
             await PublishAsync(entity, cancellationToken);
         }
     }
