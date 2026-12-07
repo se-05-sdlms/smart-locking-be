@@ -12,7 +12,11 @@ public static class LocalDevSeeder
     {
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        if (await db.Users.AnyAsync()) return;
+        if (await db.Users.AnyAsync())
+        {
+            await SeedOperatorDataIfMissingAsync(db);
+            return;
+        }
 
         var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHashService>();
         var now = DateTimeOffset.UtcNow;
@@ -194,6 +198,190 @@ public static class LocalDevSeeder
             CreateSub(res4Profile.Id, plan1, locker1.Id, now),
             CreateSub(res5Profile.Id, plan2, locker3.Id, now),
             CreateSub(res6Profile.Id, plan2, locker3.Id, now)
+        );
+
+        await db.SaveChangesAsync();
+        await SeedOperatorDataIfMissingAsync(db);
+    }
+
+    private static async Task SeedOperatorDataIfMissingAsync(ApplicationDbContext db)
+    {
+        User? operatorUser = await db.Users.FirstOrDefaultAsync(u => u.Email == "test@gmail.com");
+        User? adminUser = await db.Users.FirstOrDefaultAsync(u => u.Email == "admin@gmail.com");
+        if (operatorUser is null || adminUser is null) return;
+        if (await db.OperatorAssignments.AnyAsync(a => a.OperatorUserId == operatorUser.Id)) return;
+
+        List<Locker> lockers = await db.Lockers
+            .Include(l => l.Compartments)
+            .OrderBy(l => l.Code)
+            .ToListAsync();
+        if (lockers.Count == 0) return;
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        if (!await db.Set<OperatorSupportContact>().AnyAsync(c => c.OperatorUserId == operatorUser.Id))
+        {
+            db.Set<OperatorSupportContact>().Add(new OperatorSupportContact
+            {
+                OperatorUserId = operatorUser.Id,
+                DisplayName = "Nguyễn Minh Tuấn",
+                WorkPhoneNumber = operatorUser.PhoneNumber ?? "0905111002",
+                IsPublic = true,
+                UtcOffsetMinutes = 420,
+                WeekdaysMask = 127,
+                StartsAtMinute = 450,
+                EndsAtMinute = 1260,
+                Instructions = "Liên hệ trực tiếp kỹ thuật viên phụ trách cụm tủ khu vực FPT City khi cần hỗ trợ khẩn cấp.",
+                UpdatedByUserId = adminUser.Id,
+                UpdatedAt = now
+            });
+        }
+
+        foreach (Locker locker in lockers)
+        {
+            db.OperatorAssignments.Add(new OperatorAssignment
+            {
+                Id = Guid.NewGuid(),
+                LockerId = locker.Id,
+                OperatorUserId = operatorUser.Id,
+                AssignedByUserId = adminUser.Id,
+                AssignedAt = now.AddDays(-7),
+                Reason = $"Phụ trách vận hành chính cụm tủ {locker.Code}"
+            });
+        }
+
+        Locker? fptu = lockers.FirstOrDefault(l => l.Code == "FPTU-DN") ?? lockers[0];
+        Locker? plaza1 = lockers.FirstOrDefault(l => l.Code == "FPT-PLAZA-1") ?? lockers[0];
+        Locker? plaza2 = lockers.FirstOrDefault(l => l.Code == "FPT-PLAZA-2") ?? lockers[0];
+        LockerCompartment? fptuComp = fptu.Compartments.FirstOrDefault(c => c.Code == "A03") ?? fptu.Compartments.FirstOrDefault();
+        LockerCompartment? plaza1Comp = plaza1.Compartments.FirstOrDefault();
+        LockerCompartment? plaza2Comp = plaza2.Compartments.FirstOrDefault();
+
+        User? resident1 = await db.Users.FirstOrDefaultAsync(u => u.PhoneNumber == "0900000001");
+
+        Incident inc1 = new()
+        {
+            Id = Guid.NewGuid(),
+            ReferenceCode = "INC-20261207-01",
+            Category = "CannotOpenCompartment",
+            ReporterUserId = resident1?.Id,
+            ReporterName = "Phạm Ngọc Anh",
+            ReporterPhone = resident1?.PhoneNumber ?? "0900000001",
+            LockerId = fptu.Id,
+            LockerCompartmentId = fptuComp?.Id,
+            AssignedOperatorUserId = operatorUser.Id,
+            Type = "Compartment",
+            Source = IncidentSource.Resident,
+            Status = IncidentStatus.Open,
+            HandlingMode = IncidentHandlingMode.RemoteThenOnSite,
+            WorkflowStage = IncidentWorkflowStage.QueuedForSiteVisit,
+            RequiresSiteVisit = true,
+            Title = $"Ngăn {fptuComp?.Code ?? "A03"} phản hồi chậm khi mở khóa",
+            Description = "Cư dân báo cửa ngăn bật nhẹ nhưng chốt chưa nhả hoàn toàn, cần kiểm tra trực tiếp tại tủ.",
+            CreatedAt = now.AddHours(-2),
+            UpdatedAt = now.AddHours(-2)
+        };
+
+        Incident inc2 = new()
+        {
+            Id = Guid.NewGuid(),
+            ReferenceCode = "INC-20261206-02",
+            Category = "LockerHardware",
+            ReporterName = "Nguyễn Văn Hùng (Shipper)",
+            ReporterPhone = "0914222333",
+            LockerId = plaza2.Id,
+            LockerCompartmentId = plaza2Comp?.Id,
+            AssignedOperatorUserId = operatorUser.Id,
+            Type = "Locker",
+            Source = IncidentSource.Guest,
+            Status = IncidentStatus.Investigating,
+            HandlingMode = IncidentHandlingMode.RemoteThenOnSite,
+            WorkflowStage = IncidentWorkflowStage.QueuedForSiteVisit,
+            RequiresSiteVisit = true,
+            AcknowledgedAt = now.AddHours(-5),
+            Title = "Kiểm tra tem QR và đèn LED khu vực sảnh",
+            Description = "Tem QR trên thân tủ bị mờ góc dưới, cần in dán lại và kiểm tra độ sáng đèn trạng thái.",
+            CreatedAt = now.AddHours(-6),
+            UpdatedAt = now.AddHours(-4)
+        };
+
+        Incident inc3 = new()
+        {
+            Id = Guid.NewGuid(),
+            ReferenceCode = "INC-20261204-03",
+            Category = "DoorSensor",
+            ReporterName = "Quầy Lễ tân Sảnh A",
+            ReporterPhone = "02363999888",
+            LockerId = plaza1.Id,
+            LockerCompartmentId = plaza1Comp?.Id,
+            AssignedOperatorUserId = operatorUser.Id,
+            Type = "Compartment",
+            Source = IncidentSource.Guest,
+            Status = IncidentStatus.Resolved,
+            HandlingMode = IncidentHandlingMode.RemoteThenOnSite,
+            WorkflowStage = IncidentWorkflowStage.Resolved,
+            RequiresSiteVisit = true,
+            AcknowledgedAt = now.AddDays(-2).AddMinutes(10),
+            ResolvedAt = now.AddDays(-1),
+            Title = $"Cân chỉnh bản lề và cảm biến đóng cửa ngăn {plaza1Comp?.Code ?? "B01"}",
+            Description = "Cảm biến báo cửa mở dù đã đóng khít.",
+            ResolutionSummary = "Đã vệ sinh tiếp điểm nam châm và siết lại bản lề cửa ngăn, hoạt động ổn định.",
+            CreatedAt = now.AddDays(-2),
+            UpdatedAt = now.AddDays(-1)
+        };
+
+        db.Incidents.AddRange(inc1, inc2, inc3);
+
+        MaintenanceRequest m1 = new()
+        {
+            Id = Guid.NewGuid(),
+            LockerId = fptu.Id,
+            LockerCompartmentId = fptuComp?.Id,
+            CreatedByUserId = operatorUser.Id,
+            Status = MaintenanceStatus.InProgress,
+            Description = $"Kiểm tra chốt điện từ và tra dầu bản lề ngăn {fptuComp?.Code ?? "A03"}",
+            CreatedAt = now.AddHours(-3),
+            UpdatedAt = now.AddHours(-1)
+        };
+
+        MaintenanceRequest m2 = new()
+        {
+            Id = Guid.NewGuid(),
+            LockerId = plaza1.Id,
+            LockerCompartmentId = plaza1Comp?.Id,
+            CreatedByUserId = operatorUser.Id,
+            Status = MaintenanceStatus.Closed,
+            Description = "Bảo dưỡng định kỳ nguồn điện và kết nối mạng cụm tủ FPT Plaza 1",
+            ResolutionSummary = "Nguồn 12V ổn định, tín hiệu Wi-Fi/MQTT tốt.",
+            ClosedAt = now.AddDays(-1),
+            CreatedAt = now.AddDays(-2),
+            UpdatedAt = now.AddDays(-1)
+        };
+
+        db.MaintenanceRequests.AddRange(m1, m2);
+        db.MaintenanceActivities.AddRange(
+            new MaintenanceActivity
+            {
+                Id = Guid.NewGuid(),
+                MaintenanceRequestId = m1.Id,
+                ActionByUserId = operatorUser.Id,
+                ActionType = "InProgress",
+                FromStatus = MaintenanceStatus.Open,
+                ToStatus = MaintenanceStatus.InProgress,
+                Notes = "Đã tiếp nhận và chuẩn bị linh kiện thay thế.",
+                CreatedAt = now.AddHours(-1)
+            },
+            new MaintenanceActivity
+            {
+                Id = Guid.NewGuid(),
+                MaintenanceRequestId = m2.Id,
+                ActionByUserId = operatorUser.Id,
+                ActionType = "Closed",
+                FromStatus = MaintenanceStatus.InProgress,
+                ToStatus = MaintenanceStatus.Closed,
+                Notes = "Hoàn tất kiểm tra định kỳ, thiết bị vận hành bình thường.",
+                CreatedAt = now.AddDays(-1)
+            }
         );
 
         await db.SaveChangesAsync();
