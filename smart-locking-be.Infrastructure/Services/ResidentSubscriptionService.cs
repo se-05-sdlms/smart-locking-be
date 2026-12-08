@@ -21,7 +21,72 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             ?? throw new NotFoundException(UserErrorCodes.NotFound, "Resident profile not found.");
         var plan = await db.SubscriptionPlans.AsNoTracking().SingleOrDefaultAsync(p => p.Id == request.PlanId && p.IsActive, cancellationToken)
             ?? throw new NotFoundException(SubscriptionErrorCodes.NotFound, "Subscription plan is unavailable.");
-        if (plan.Price == 0) return await ActivateFreePlanAsync(resident.Id, plan, cancellationToken);
+
+        DateTimeOffset now = clock.GetUtcNow();
+        var currentActive = await db.ResidentSubscriptions.AsNoTracking()
+            .Where(s => s.ResidentProfileId == resident.Id && s.Status == SubscriptionStatus.Active && s.EndDate > now)
+            .OrderByDescending(s => s.EndDate)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        Guid targetLockerId;
+        bool isRenewal = false;
+        if (currentActive is not null)
+        {
+            if (currentActive.SubscriptionPlanId != plan.Id ||
+                (request.LockerId.HasValue && resident.RegisteredLockerId.HasValue && request.LockerId.Value != resident.RegisteredLockerId.Value))
+            {
+                throw new ConflictException("subscription/change_not_allowed",
+                    "Chỉ có thể gia hạn cùng gói tại tủ hiện tại. Muốn đổi gói hoặc đổi tủ, vui lòng chờ gói cũ hết hạn và lấy hết đồ trong ngăn.");
+            }
+            targetLockerId = resident.RegisteredLockerId ?? request.LockerId ?? throw BadRequestException.For("lockerId", "Vui lòng chọn tủ cố định.");
+            isRenewal = true;
+        }
+        else
+        {
+            targetLockerId = request.LockerId.HasValue && request.LockerId.Value != Guid.Empty
+                ? request.LockerId.Value
+                : resident.RegisteredLockerId ?? throw BadRequestException.For("lockerId", "Vui lòng chọn tủ cố định để đăng ký gói.");
+
+            bool hasActiveItemsOnOtherLocker = await db.Parcels.AsNoTracking()
+                .AnyAsync(p => p.DeliveryRequest.ResidentProfileId == resident.Id &&
+                               p.DeliveryRequest.LockerId != targetLockerId &&
+                               (p.Status == ParcelStatus.Stored || p.Status == ParcelStatus.Overdue), cancellationToken)
+                || await db.ReturnRequests.AsNoTracking()
+                .AnyAsync(r => r.ResidentProfileId == resident.Id &&
+                               r.LockerId != targetLockerId &&
+                               (r.Status == ReturnRequestStatus.Allocated || r.Status == ReturnRequestStatus.Deposited), cancellationToken);
+            if (hasActiveItemsOnOtherLocker)
+            {
+                throw new ConflictException("subscription/active_items_in_locker",
+                    "Bạn vẫn còn đồ trong ngăn tủ cũ. Vui lòng lấy hết đồ trước khi đổi sang tủ khác.");
+            }
+
+            bool lockerOperational = await db.OperationalLockers().AnyAsync(l => l.Id == targetLockerId, cancellationToken);
+            if (!lockerOperational)
+                throw new ConflictException(LockerErrorCodes.NotOperational, "Tủ đã chọn hiện không hoạt động.");
+
+            int availableCompartments = await db.LockerCompartments.AsNoTracking()
+                .CountAsync(c => c.LockerId == targetLockerId &&
+                                 c.OperationalStatus == LockerCompartmentOperationalStatus.Operational &&
+                                 (c.AssignedResidentProfileId == null || c.AssignedResidentProfileId == resident.Id), cancellationToken);
+            DateTimeOffset pendingCutoff = now.AddMinutes(-15);
+            int pendingReservedSlots = await db.ResidentSubscriptions.AsNoTracking()
+                .Where(s => s.TargetLockerId == targetLockerId &&
+                            s.ResidentProfileId != resident.Id &&
+                            s.Status == SubscriptionStatus.PendingPayment &&
+                            s.CreatedAt >= pendingCutoff)
+                .SumAsync(s => (int?)(s.MaxActiveParcelsSnapshot ?? 1), cancellationToken) ?? 0;
+            int netAvailable = Math.Max(0, availableCompartments - pendingReservedSlots);
+            if (netAvailable < plan.MaxActiveParcels)
+            {
+                throw new ConflictException("subscription/insufficient_compartments",
+                    netAvailable == 0
+                        ? "Tủ này đã hết ngăn trống. Vui lòng chọn tủ khác."
+                        : $"Tủ này chỉ còn {netAvailable} ngăn trống, không đủ cho gói {plan.MaxActiveParcels} ngăn.");
+            }
+        }
+
+        if (plan.Price == 0) return await ActivateFreePlanAsync(resident.Id, plan, targetLockerId, isRenewal, cancellationToken);
         if (plan.Price <= 0 || plan.Price > int.MaxValue || decimal.Truncate(plan.Price) != plan.Price)
             throw new BadRequestException(SubscriptionErrorCodes.InvalidPayment, "PayOS payment requires a positive VND amount.");
         if (!IsHttpUrl(options.Value.ReturnUrl) || !IsHttpUrl(options.Value.CancelUrl))
@@ -32,7 +97,6 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"ResidentProfile\" WHERE \"Id\" = {resident.Id} FOR UPDATE", cancellationToken);
         // Re-read after locking; account changes serialize on this same resident row.
         resident = await db.ResidentProfiles.AsNoTracking().SingleAsync(r => r.Id == resident.Id, cancellationToken);
-        DateTimeOffset now = clock.GetUtcNow();
         // Random positive 52-bit code stays exact in JavaScript and works across API instances.
         long orderCode = (BitConverter.ToInt64(RandomNumberGenerator.GetBytes(8)) & 0x000FFFFFFFFFFFFF) + 1;
         var subscription = new ResidentSubscription
@@ -40,6 +104,7 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             Id = Guid.NewGuid(),
             ResidentProfileId = resident.Id,
             SubscriptionPlanId = plan.Id,
+            TargetLockerId = targetLockerId,
             Status = SubscriptionStatus.PendingPayment,
             PriceSnapshot = plan.Price,
             PlanCodeSnapshot = plan.Code,
@@ -64,7 +129,7 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
     }
 
     // A free plan needs no PayOS checkout: it takes effect immediately and queues after any current period.
-    private async Task<SubscriptionCheckoutResponse> ActivateFreePlanAsync(Guid residentId, SubscriptionPlan plan, CancellationToken cancellationToken)
+    private async Task<SubscriptionCheckoutResponse> ActivateFreePlanAsync(Guid residentId, SubscriptionPlan plan, Guid targetLockerId, bool isRenewal, CancellationToken cancellationToken)
     {
         await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         if (db.Database.IsRelational())
@@ -79,7 +144,7 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             .Select(s => new { s.SubscriptionPlanId, s.EndDate }).ToListAsync(cancellationToken);
         // Free periods must not be farmed: one running or queued period per free plan.
         if (active.Any(s => s.SubscriptionPlanId == plan.Id))
-            throw new ConflictException(SubscriptionErrorCodes.AlreadyExists, "This free plan is already active.");
+            throw new ConflictException(SubscriptionErrorCodes.AlreadyExists, "Gói miễn phí này đang hoạt động.");
 
         DateTimeOffset start = active.Count > 0 ? active.Max(s => s.EndDate) : now;
         var subscription = new ResidentSubscription
@@ -87,6 +152,7 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             Id = Guid.NewGuid(),
             ResidentProfileId = residentId,
             SubscriptionPlanId = plan.Id,
+            TargetLockerId = targetLockerId,
             Status = SubscriptionStatus.Active,
             PriceSnapshot = 0,
             PlanCodeSnapshot = plan.Code,
@@ -100,6 +166,10 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             UpdatedAt = now
         };
         db.ResidentSubscriptions.Add(subscription);
+        if (!isRenewal)
+        {
+            await AssignFixedCompartmentsAsync(residentId, targetLockerId, plan.MaxActiveParcels, now, cancellationToken);
+        }
         await db.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return new(subscription.Id, string.Empty, 0, 0, Activated: true);
@@ -140,6 +210,11 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
         subscription.PaidAt = now;
         subscription.ExternalTransactionId = payment.Reference;
         subscription.UpdatedAt = now;
+        if (latestEnd is null && subscription.TargetLockerId.HasValue)
+        {
+            int slots = subscription.MaxActiveParcelsSnapshot ?? 1;
+            await AssignFixedCompartmentsAsync(residentId, subscription.TargetLockerId.Value, slots, now, cancellationToken);
+        }
         await db.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
     }
@@ -158,6 +233,58 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
             .Where(s => s.ResidentProfile.UserId == userId).OrderByDescending(s => s.CreatedAt)
             .ToListAsync(cancellationToken)).Select(Map).ToArray();
 
+    public async Task<LockerSubscriptionOptionsResponse> GetLockerSubscriptionOptionsAsync(Guid? userId, Guid lockerId, CancellationToken cancellationToken = default)
+    {
+        var locker = await db.Lockers.AsNoTracking()
+            .Include(l => l.Compartments)
+            .SingleOrDefaultAsync(l => l.Id == lockerId, cancellationToken)
+            ?? throw new NotFoundException(LockerErrorCodes.NotFound, "Không tìm thấy tủ.");
+
+        int totalCompartments = locker.Compartments.Count(c => c.OperationalStatus == LockerCompartmentOperationalStatus.Operational);
+        int availableCompartments = locker.Compartments.Count(c => c.OperationalStatus == LockerCompartmentOperationalStatus.Operational && c.AssignedResidentProfileId == null);
+
+        Guid? currentActivePlanId = null;
+        Guid? registeredLockerId = null;
+        if (userId.HasValue && userId.Value != Guid.Empty)
+        {
+            DateTimeOffset now = clock.GetUtcNow();
+            var resident = await db.ResidentProfiles.AsNoTracking()
+                .Where(r => r.UserId == userId.Value)
+                .Select(r => new { r.Id, r.RegisteredLockerId })
+                .FirstOrDefaultAsync(cancellationToken);
+            if (resident is not null)
+            {
+                registeredLockerId = resident.RegisteredLockerId;
+                currentActivePlanId = await db.ResidentSubscriptions.AsNoTracking()
+                    .Where(s => s.ResidentProfileId == resident.Id && s.Status == SubscriptionStatus.Active && s.EndDate > now)
+                    .OrderByDescending(s => s.EndDate)
+                    .Select(s => (Guid?)s.SubscriptionPlanId)
+                    .FirstOrDefaultAsync(cancellationToken);
+            }
+        }
+
+        var plans = await db.SubscriptionPlans.AsNoTracking()
+            .Where(p => p.IsActive)
+            .OrderBy(p => p.MaxActiveParcels)
+            .ThenBy(p => p.Price)
+            .ToListAsync(cancellationToken);
+
+        var options = plans.Select(p =>
+        {
+            bool isSameActiveFree = currentActivePlanId.HasValue && currentActivePlanId.Value == p.Id && p.Price == 0;
+            bool isRenewal = currentActivePlanId.HasValue && currentActivePlanId.Value == p.Id && registeredLockerId == lockerId && p.Price > 0;
+            bool isEligible = isRenewal || (!currentActivePlanId.HasValue && availableCompartments >= p.MaxActiveParcels);
+            string? reason = isEligible ? null :
+                isSameActiveFree ? "Gói miễn phí này đang hoạt động." :
+                currentActivePlanId.HasValue ? "Bạn đang có gói hoạt động, chỉ có thể gia hạn cùng gói tại tủ hiện tại." :
+                availableCompartments == 0 ? "Tủ đã hết ngăn trống." :
+                $"Tủ chỉ còn {availableCompartments} ngăn trống.";
+            return new LockerSubscriptionPlanOption(p.Id, p.Code, p.Name, p.Description, p.Price, p.DurationDays, p.MaxActiveParcels, isEligible, reason, isRenewal);
+        }).ToArray();
+
+        return new LockerSubscriptionOptionsResponse(locker.Id, locker.Code, locker.Code, locker.Address, totalCompartments, availableCompartments, options);
+    }
+
     public async Task<int> ExpireOutdatedSubscriptionsAsync(CancellationToken cancellationToken = default)
     {
         DateTimeOffset now = clock.GetUtcNow();
@@ -166,7 +293,120 @@ public sealed class ResidentSubscriptionService(ApplicationDbContext db, IPaymen
         var expired = await query.ToListAsync(cancellationToken);
         foreach (var subscription in expired) { subscription.Status = SubscriptionStatus.Expired; subscription.UpdatedAt = now; }
         await db.SaveChangesAsync(cancellationToken);
+
+        var affectedResidentIds = expired.Select(s => s.ResidentProfileId).Distinct().ToArray();
+        if (affectedResidentIds.Length > 0)
+        {
+            var stillActiveResidentIds = await db.ResidentSubscriptions.AsNoTracking()
+                .Where(s => affectedResidentIds.Contains(s.ResidentProfileId) && s.Status == SubscriptionStatus.Active && s.EndDate >= now)
+                .Select(s => s.ResidentProfileId)
+                .Distinct()
+                .ToListAsync(cancellationToken);
+            var releaseResidentIds = affectedResidentIds.Except(stillActiveResidentIds).ToArray();
+            if (releaseResidentIds.Length > 0)
+            {
+                var compartments = await db.LockerCompartments
+                    .Where(c => c.AssignedResidentProfileId != null && releaseResidentIds.Contains(c.AssignedResidentProfileId.Value))
+                    .ToListAsync(cancellationToken);
+                foreach (var c in compartments)
+                {
+                    bool hasItems = await db.Parcels.AsNoTracking().AnyAsync(p => p.DeliveryRequest.AllocatedCompartmentId == c.Id && (p.Status == ParcelStatus.Stored || p.Status == ParcelStatus.Overdue), cancellationToken)
+                        || await db.ReturnRequests.AsNoTracking().AnyAsync(r => r.AllocatedCompartmentId == c.Id && (r.Status == ReturnRequestStatus.Allocated || r.Status == ReturnRequestStatus.Deposited), cancellationToken);
+                    if (!hasItems)
+                    {
+                        c.AssignedResidentProfileId = null;
+                        c.UpdatedAt = now;
+                    }
+                }
+                await db.SaveChangesAsync(cancellationToken);
+            }
+        }
         return expired.Count;
+    }
+
+    private async Task AssignFixedCompartmentsAsync(Guid residentId, Guid targetLockerId, int count, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        if (db.Database.IsRelational())
+        {
+            await LockerAvailability.LockScopeAsync(db, targetLockerId, cancellationToken);
+        }
+
+        var resident = await db.ResidentProfiles.SingleAsync(r => r.Id == residentId, cancellationToken);
+        resident.RegisteredLockerId = targetLockerId;
+        resident.UpdatedAt = now;
+
+        var existingAssigned = await db.LockerCompartments
+            .Where(c => c.AssignedResidentProfileId == residentId)
+            .OrderBy(c => c.Code)
+            .ToListAsync(cancellationToken);
+
+        var occupiedIds = new HashSet<Guid>();
+        if (existingAssigned.Count > 0)
+        {
+            var existingIds = existingAssigned.Select(c => c.Id).ToArray();
+            var parcelCompIds = await db.Parcels.AsNoTracking()
+                .Where(p => p.DeliveryRequest.AllocatedCompartmentId != null &&
+                            existingIds.Contains(p.DeliveryRequest.AllocatedCompartmentId.Value) &&
+                            (p.Status == ParcelStatus.Stored || p.Status == ParcelStatus.Overdue))
+                .Select(p => p.DeliveryRequest.AllocatedCompartmentId!.Value)
+                .ToListAsync(cancellationToken);
+            var returnCompIds = await db.ReturnRequests.AsNoTracking()
+                .Where(r => r.AllocatedCompartmentId != null &&
+                            existingIds.Contains(r.AllocatedCompartmentId.Value) &&
+                            (r.Status == ReturnRequestStatus.Allocated || r.Status == ReturnRequestStatus.Deposited))
+                .Select(r => r.AllocatedCompartmentId!.Value)
+                .ToListAsync(cancellationToken);
+            foreach (var id in parcelCompIds) occupiedIds.Add(id);
+            foreach (var id in returnCompIds) occupiedIds.Add(id);
+        }
+
+        // Unassign empty compartments on other lockers or non-operational compartments on target locker.
+        var keptOnTarget = new List<LockerCompartment>();
+        foreach (var comp in existingAssigned)
+        {
+            if (comp.LockerId == targetLockerId && comp.OperationalStatus == LockerCompartmentOperationalStatus.Operational)
+            {
+                keptOnTarget.Add(comp);
+            }
+            else if (!occupiedIds.Contains(comp.Id))
+            {
+                comp.AssignedResidentProfileId = null;
+                comp.UpdatedAt = now;
+            }
+        }
+
+        // If downgrading (e.g., 2 -> 1), release excess empty compartments on target locker.
+        if (keptOnTarget.Count > count)
+        {
+            int toRelease = keptOnTarget.Count - count;
+            foreach (var comp in keptOnTarget.Where(c => !occupiedIds.Contains(c.Id)).Take(toRelease).ToList())
+            {
+                comp.AssignedResidentProfileId = null;
+                comp.UpdatedAt = now;
+                keptOnTarget.Remove(comp);
+            }
+            return;
+        }
+
+        int needed = count - keptOnTarget.Count;
+        if (needed <= 0) return;
+
+        var available = await db.LockerCompartments
+            .Where(c => c.LockerId == targetLockerId &&
+                        c.OperationalStatus == LockerCompartmentOperationalStatus.Operational &&
+                        c.AssignedResidentProfileId == null)
+            .OrderBy(c => c.Code)
+            .ToListAsync(cancellationToken);
+        if (available.Count < needed)
+        {
+            throw new ConflictException("subscription/insufficient_compartments",
+                $"Tủ chỉ còn {available.Count} ngăn trống, không đủ để cấp {count} ngăn cố định.");
+        }
+        foreach (var comp in available.OrderBy(_ => Random.Shared.Next()).Take(needed))
+        {
+            comp.AssignedResidentProfileId = residentId;
+            comp.UpdatedAt = now;
+        }
     }
 
     private static bool IsHttpUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https";

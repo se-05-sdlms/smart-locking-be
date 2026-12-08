@@ -9,7 +9,8 @@ public interface IParcelPickupService
         Guid parcelId,
         string? ipAddress,
         string? deviceContext,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? scannedLockerCode = null);
 
     Task<PickupConfirmationResponse> ConfirmPickupAsync(
         Guid lockerAccessEventId,

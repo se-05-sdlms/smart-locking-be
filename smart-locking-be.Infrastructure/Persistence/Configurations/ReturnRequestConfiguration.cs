@@ -11,6 +11,8 @@ public sealed class ReturnRequestConfiguration() : BaseConfiguration<ReturnReque
         Varchar(builder.Property(entity => entity.ReturnCode)).IsRequired().HasMaxLength(100);
         Text(builder.Property(entity => entity.ReturnReason));
         Varchar(builder.Property(entity => entity.ReturnImageUrl)).HasMaxLength(2048);
+        Varchar(builder.Property(entity => entity.RecipientPhone)).HasMaxLength(32);
+        Varchar(builder.Property(entity => entity.RecipientNameSnapshot)).HasMaxLength(150);
         Varchar(builder.Property(entity => entity.ShipperSessionTokenHash)).HasMaxLength(256);
         EnumAsString(builder.Property(entity => entity.Status)).IsRequired();
         Text(builder.Property(entity => entity.FailureReason));
@@ -31,6 +33,13 @@ public sealed class ReturnRequestConfiguration() : BaseConfiguration<ReturnReque
             .WithMany(compartment => compartment.ReturnRequests)
             .HasForeignKey(entity => entity.AllocatedCompartmentId)
             .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne(entity => entity.RecipientUser)
+            .WithMany()
+            .HasForeignKey(entity => entity.RecipientUserId)
+            .OnDelete(DeleteBehavior.SetNull);
+
+        builder.HasIndex(entity => entity.RecipientUserId)
+            .HasDatabaseName("IX_ReturnRequest_RecipientUserId");
 
         builder.HasIndex(entity => entity.ReturnCode)
             .HasDatabaseName("UX_ReturnRequest_ReturnCode")

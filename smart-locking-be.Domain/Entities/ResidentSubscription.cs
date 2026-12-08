@@ -23,6 +23,11 @@ public sealed class ResidentSubscription
     public Guid SubscriptionPlanId { get; set; }
 
     /// <summary>
+    /// Mã tủ cố định được chọn khi đăng ký gói (nếu có).
+    /// </summary>
+    public Guid? TargetLockerId { get; set; }
+
+    /// <summary>
     /// Thời điểm bắt đầu hiệu lực của gói cước.
     /// </summary>
     public DateTimeOffset StartDate { get; set; }

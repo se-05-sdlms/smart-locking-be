@@ -49,13 +49,18 @@ public sealed class ReturnImageUrlHttpPostgresTests : IAsyncLifetime
         connectionString = builder.ConnectionString;
         await using var db = Context();
         await db.Database.MigrateAsync();
-        db.Add(new ResidentProfile
+        var locker = new Locker { Id = Guid.NewGuid(), Code = "RETURN-IMAGE", DeviceIdentifier = "return-image", OperationalStatus = LockerOperationalStatus.Operational };
+        var resident = new ResidentProfile
         {
             Id = Guid.NewGuid(),
             FullName = "Image round trip resident",
             User = new User { Id = userId, Email = "return-image@example.test", Role = UserRole.Resident, Status = UserStatus.Active },
-            RegisteredLocker = new Locker { Id = Guid.NewGuid(), Code = "RETURN-IMAGE", DeviceIdentifier = "return-image", OperationalStatus = LockerOperationalStatus.Operational }
-        });
+            RegisteredLocker = locker
+        };
+        var plan = new SubscriptionPlan { Id = Guid.NewGuid(), Code = "FREE_TEST", Name = "Free Test", Price = 0m, DurationDays = 30, MaxActiveParcels = 1, IsActive = true };
+        db.AddRange(locker, resident, plan,
+            new ResidentSubscription { Id = Guid.NewGuid(), ResidentProfileId = resident.Id, SubscriptionPlanId = plan.Id, TargetLockerId = locker.Id, Status = SubscriptionStatus.Active, StartDate = DateTimeOffset.UtcNow.AddDays(-1), EndDate = DateTimeOffset.UtcNow.AddDays(29) },
+            new LockerCompartment { Id = Guid.NewGuid(), LockerId = locker.Id, AssignedResidentProfileId = resident.Id, Code = "A01", HardwareCode = "HW-A01", HardwareChannel = 1, OperationalStatus = LockerCompartmentOperationalStatus.Operational, DoorStatus = DoorStatus.Closed });
         await db.SaveChangesAsync();
     }
 

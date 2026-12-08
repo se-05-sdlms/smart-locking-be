@@ -5,7 +5,7 @@ public sealed record RegisterRequest(
     string OtpCode,
     string Password,
     string FullName,
-    Guid RegisteredLockerId,
+    Guid? RegisteredLockerId,
     string? Email,
     string? TermsVersion = null,
     string? PrivacyVersion = null,

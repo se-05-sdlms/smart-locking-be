@@ -46,11 +46,13 @@ public sealed class ParcelsController(
         return Ok(await parcelService.GetHistoryAsync(userId, role, id, cancellationToken));
     }
 
+    public sealed record UnlockPickupBody(string? ScannedLockerCode = null);
+
     [HttpPost("{id:guid}/unlock-pickup")]
     [Authorize(Roles = "Resident")]
     [EnableRateLimiting(RateLimitPolicyNames.DeviceCommand)]
     [RequestTimeout(RequestTimeoutPolicyNames.DeviceCommand)]
-    public async Task<IActionResult> UnlockPickup(Guid id, CancellationToken cancellationToken)
+    public async Task<IActionResult> UnlockPickup(Guid id, [FromBody] UnlockPickupBody? body = null, CancellationToken cancellationToken = default)
     {
         Guid userId = User.GetRequiredUserId();
 
@@ -59,7 +61,8 @@ public sealed class ParcelsController(
             id,
             HttpContext.Connection.RemoteIpAddress?.ToString(),
             Request.Headers.UserAgent.ToString(),
-            cancellationToken);
+            cancellationToken,
+            body?.ScannedLockerCode);
         return response.Result switch
         {
             LockerAccessResult.Succeeded => Accepted(response),

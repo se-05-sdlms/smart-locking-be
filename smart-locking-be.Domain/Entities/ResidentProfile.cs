@@ -86,4 +86,9 @@ public sealed class ResidentProfile
     /// Các gói cước cư dân đã đăng ký.
     /// </summary>
     public ICollection<ResidentSubscription> Subscriptions { get; set; } = new List<ResidentSubscription>();
+
+    /// <summary>
+    /// Các ngăn locker được cấp cố định cho cư dân theo gói đang hoạt động.
+    /// </summary>
+    public ICollection<LockerCompartment> AssignedCompartments { get; set; } = new List<LockerCompartment>();
 }

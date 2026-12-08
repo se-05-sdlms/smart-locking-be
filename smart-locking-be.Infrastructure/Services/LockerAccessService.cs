@@ -40,7 +40,7 @@ public sealed class LockerAccessService(
             if (returnRequest is null || returnRequest.Cancellation is not null || returnRequest.LockerId != request.LockerId
                 || returnRequest.AllocatedCompartmentId != request.LockerCompartmentId
                 || (dropOff ? returnRequest.Status != ReturnRequestStatus.Allocated || returnRequest.ResidentProfile.UserId != request.UserId
-                    : returnRequest.Status != ReturnRequestStatus.Deposited || string.IsNullOrWhiteSpace(returnRequest.ShipperSessionTokenHash)))
+                    : returnRequest.Status != ReturnRequestStatus.Deposited || (string.IsNullOrWhiteSpace(returnRequest.ShipperSessionTokenHash) && !(request.UserId.HasValue && returnRequest.RecipientUserId == request.UserId.Value))))
                 throw new ConflictException(ReturnErrorCodes.InvalidState, "Return access is revoked or no longer available.");
         }
 

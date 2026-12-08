@@ -626,7 +626,8 @@ public sealed class DeliveryRequestService(
                 deliveryRequest.Id,
                 null,
                 reservationExpiresAt,
-                cancellationToken);
+                cancellationToken,
+                deliveryRequest.ResidentProfileId);
             if (allocated is null)
             {
                 deliveryRequest.Status = DeliveryRequestStatus.Failed;

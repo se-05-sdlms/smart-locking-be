@@ -50,8 +50,19 @@ public sealed class ReturnRequest
     public string? ReturnImageUrl { get; set; }
 
     /// <summary>
-    /// Số điện thoại của Shipper đến nhận hàng trả nếu đã xác định.
+    /// Số điện thoại của Shipper/người nhận đến lấy hàng nếu đã xác định.
     /// </summary>
+    public string? RecipientPhone { get; set; }
+
+    /// <summary>
+    /// Mã định danh tài khoản người nhận nếu SĐT đã đăng ký trong hệ thống.
+    /// </summary>
+    public Guid? RecipientUserId { get; set; }
+
+    /// <summary>
+    /// Tên hiển thị của người nhận tại thời điểm tạo đơn.
+    /// </summary>
+    public string? RecipientNameSnapshot { get; set; }
 
     /// <summary>
     /// Giá trị băm của token phiên làm việc của Shipper khi thực hiện lấy hàng trả nếu dùng guest session token.
@@ -107,6 +118,11 @@ public sealed class ReturnRequest
     /// Hồ sơ Cư dân tạo yêu cầu trả hàng.
     /// </summary>
     public ResidentProfile ResidentProfile { get; set; } = null!;
+
+    /// <summary>
+    /// Tài khoản người nhận nếu SĐT đã đăng ký.
+    /// </summary>
+    public User? RecipientUser { get; set; }
 
     /// <summary>
     /// Kiện hàng gốc liên quan nếu có.

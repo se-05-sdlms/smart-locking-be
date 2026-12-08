@@ -9,7 +9,8 @@ public interface ICompartmentAllocationService
         Guid? deliveryRequestId,
         Guid? returnRequestId,
         DateTimeOffset expiresAt,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        Guid? assignedResidentProfileId = null);
 
     Task ReleaseAsync(
         Guid? deliveryRequestId,

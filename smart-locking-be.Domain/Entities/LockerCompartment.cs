@@ -18,6 +18,11 @@ public sealed class LockerCompartment
     public Guid LockerId { get; set; }
 
     /// <summary>
+    /// Mã định danh hồ sơ Cư dân được cấp cố định ngăn này (null nếu ngăn đang trống chưa gán gói).
+    /// </summary>
+    public Guid? AssignedResidentProfileId { get; set; }
+
+    /// <summary>
     /// Mã ngăn hiển thị duy nhất trong phạm vi tủ locker (ví dụ: A01, B02).
     /// </summary>
     public string Code { get; set; } = string.Empty;
@@ -61,6 +66,11 @@ public sealed class LockerCompartment
     /// Tủ locker chứa ngăn này.
     /// </summary>
     public Locker Locker { get; set; } = null!;
+
+    /// <summary>
+    /// Hồ sơ Cư dân được cấp cố định ngăn này.
+    /// </summary>
+    public ResidentProfile? AssignedResidentProfile { get; set; }
 
     /// <summary>
     /// Các yêu cầu giao hàng từng được phân bổ vào ngăn locker này.

@@ -12,7 +12,10 @@ public interface IReturnRequestService
         int pageNumber = 1,
         int pageSize = 20);
     Task<ReturnRequestResponse> GetAsync(Guid residentUserId, Guid id, CancellationToken cancellationToken = default);
-    Task<ReturnUnlockResponse> OpenCompartmentAsync(Guid residentUserId, Guid id, CancellationToken cancellationToken = default);
+    Task<ResolveReturnRecipientResponse> ResolveRecipientAsync(string phone, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<IncomingReturnResponse>> GetIncomingAsync(Guid recipientUserId, string? lockerCode = null, CancellationToken cancellationToken = default);
+    Task<ReturnUnlockResponse> OpenCompartmentAsync(Guid residentUserId, Guid id, string? scannedLockerCode = null, CancellationToken cancellationToken = default);
+    Task<ReturnUnlockResponse> RecipientOpenCompartmentAsync(Guid recipientUserId, Guid id, string scannedLockerCode, CancellationToken cancellationToken = default);
     Task<ReturnRequestResponse> CancelAsync(Guid residentUserId, Guid id, CancellationToken cancellationToken = default);
     Task FinalizeDepositAsync(
         Guid id,

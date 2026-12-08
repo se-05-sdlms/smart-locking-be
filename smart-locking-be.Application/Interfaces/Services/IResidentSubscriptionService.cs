@@ -9,5 +9,6 @@ public interface IResidentSubscriptionService
     Task ActivateSubscriptionAsync(PayOSWebhookData payment, CancellationToken cancellationToken = default);
     Task<ResidentSubscriptionResponse?> GetCurrentAsync(Guid userId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<ResidentSubscriptionResponse>> GetHistoryAsync(Guid userId, CancellationToken cancellationToken = default);
+    Task<LockerSubscriptionOptionsResponse> GetLockerSubscriptionOptionsAsync(Guid? userId, Guid lockerId, CancellationToken cancellationToken = default);
     Task<int> ExpireOutdatedSubscriptionsAsync(CancellationToken cancellationToken = default);
 }

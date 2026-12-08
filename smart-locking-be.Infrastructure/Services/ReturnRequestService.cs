@@ -47,6 +47,34 @@ public sealed class ReturnRequestService(
             throw new ConflictException(LockerErrorCodes.NotOperational, "Registered locker is unavailable.");
 
         DateTimeOffset now = timeProvider.GetUtcNow();
+        bool hasActiveSub = await dbContext.ResidentSubscriptions.AsNoTracking()
+            .AnyAsync(s => s.ResidentProfileId == resident.Id && s.Status == SubscriptionStatus.Active && s.StartDate <= now && s.EndDate > now, cancellationToken);
+        if (!hasActiveSub)
+            throw new ConflictException("subscription/required", "Bạn cần mua gói dịch vụ để gửi đồ.");
+        bool hasFixedCompartment = await dbContext.LockerCompartments.AsNoTracking()
+            .AnyAsync(c => c.LockerId == resident.RegisteredLocker.Id && c.AssignedResidentProfileId == resident.Id && c.OperationalStatus == LockerCompartmentOperationalStatus.Operational, cancellationToken);
+        if (!hasFixedCompartment)
+            throw new ConflictException("subscription/no_assigned_compartment", "Tài khoản chưa được cấp ngăn cố định tại tủ này.");
+
+        string? normalizedRecipientPhone = null;
+        Guid? recipientUserId = null;
+        string? recipientNameSnapshot = null;
+        if (!string.IsNullOrWhiteSpace(request.RecipientPhone))
+        {
+            normalizedRecipientPhone = VietnamPhoneNumber.Normalize(request.RecipientPhone)
+                ?? throw BadRequestException.For("recipientPhone", "Số điện thoại người nhận không hợp lệ.");
+            var recipient = await dbContext.Users.AsNoTracking()
+                .Include(u => u.ResidentProfile)
+                .Where(u => u.PhoneNumber == normalizedRecipientPhone && u.Status == UserStatus.Active)
+                .Select(u => new { u.Id, FullName = u.ResidentProfile != null ? u.ResidentProfile.FullName : u.PhoneNumber })
+                .FirstOrDefaultAsync(cancellationToken);
+            if (recipient is not null)
+            {
+                recipientUserId = recipient.Id;
+                recipientNameSnapshot = recipient.FullName;
+            }
+        }
+
         ReturnRequest entity = new()
         {
             Id = Guid.NewGuid(),
@@ -55,6 +83,9 @@ public sealed class ReturnRequestService(
             ReturnCode = await GeneratePickupCodeAsync(cancellationToken),
             ReturnReason = request.Note.Trim(),
             ReturnImageUrl = request.ImageUrl.Trim(),
+            RecipientPhone = normalizedRecipientPhone,
+            RecipientUserId = recipientUserId,
+            RecipientNameSnapshot = recipientNameSnapshot,
             Status = ReturnRequestStatus.Created,
             CreatedAt = now,
             UpdatedAt = now
@@ -88,11 +119,65 @@ public sealed class ReturnRequestService(
         Map(await ResidentQuery(residentUserId).SingleOrDefaultAsync(item => item.Id == id, cancellationToken)
             ?? throw new NotFoundException(ReturnErrorCodes.NotFound, "Return request not found."));
 
-    public async Task<ReturnUnlockResponse> OpenCompartmentAsync(Guid residentUserId, Guid id, CancellationToken cancellationToken = default)
+    public async Task<ResolveReturnRecipientResponse> ResolveRecipientAsync(string phone, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(phone))
+            throw BadRequestException.For("phone", "Số điện thoại là bắt buộc.");
+        string normalized = VietnamPhoneNumber.Normalize(phone)
+            ?? throw BadRequestException.For("phone", "Số điện thoại không hợp lệ.");
+        var recipient = await dbContext.Users.AsNoTracking()
+            .Include(u => u.ResidentProfile)
+            .Where(u => u.PhoneNumber == normalized && u.Status == UserStatus.Active)
+            .Select(u => new { FullName = u.ResidentProfile != null ? u.ResidentProfile.FullName : u.PhoneNumber })
+            .FirstOrDefaultAsync(cancellationToken);
+        return recipient is null
+            ? new ResolveReturnRecipientResponse(false, null, normalized)
+            : new ResolveReturnRecipientResponse(true, recipient.FullName, normalized);
+    }
+
+    public async Task<IReadOnlyList<IncomingReturnResponse>> GetIncomingAsync(Guid recipientUserId, string? lockerCode = null, CancellationToken cancellationToken = default)
+    {
+        IQueryable<ReturnRequest> query = dbContext.ReturnRequests.AsNoTracking()
+            .Include(r => r.ResidentProfile)
+            .Include(r => r.Locker)
+            .Include(r => r.AllocatedCompartment)
+            .Where(r => r.RecipientUserId == recipientUserId && r.Cancellation == null &&
+                        (r.Status == ReturnRequestStatus.Deposited || r.Status == ReturnRequestStatus.Completed));
+        if (!string.IsNullOrWhiteSpace(lockerCode))
+        {
+            string trimmedCode = lockerCode.Trim();
+            query = query.Where(r => r.Locker.Code == trimmedCode);
+        }
+        var items = await query
+            .OrderBy(r => r.Status == ReturnRequestStatus.Deposited ? 0 : 1)
+            .ThenByDescending(r => r.ResidentDepositedAt ?? r.CreatedAt)
+            .ToListAsync(cancellationToken);
+        return items.Select(r => new IncomingReturnResponse(
+            r.Id,
+            r.Status,
+            r.ResidentProfile.FullName,
+            r.LockerId,
+            r.Locker.Code,
+            r.Locker.Code,
+            r.Locker.Address,
+            r.AllocatedCompartment?.Code,
+            r.ReturnImageUrl ?? string.Empty,
+            r.ReturnReason,
+            r.Status == ReturnRequestStatus.Deposited ? r.ReturnCode : string.Empty,
+            r.ResidentDepositedAt,
+            r.ShipperPickedUpAt)).ToArray();
+    }
+
+    public async Task<ReturnUnlockResponse> OpenCompartmentAsync(Guid residentUserId, Guid id, string? scannedLockerCode = null, CancellationToken cancellationToken = default)
     {
         await using var transition = await ReturnTransitionLock.AcquireAsync(dbContext, id, cancellationToken);
         ReturnRequest entity = await ResidentQuery(residentUserId).SingleOrDefaultAsync(item => item.Id == id, cancellationToken)
             ?? throw new NotFoundException(ReturnErrorCodes.NotFound, "Return request not found.");
+        if (!string.IsNullOrWhiteSpace(scannedLockerCode) &&
+            !string.Equals(scannedLockerCode.Trim(), entity.Locker.Code, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ConflictException("locker/qr_mismatch", $"Mã QR không khớp. Vui lòng quét đúng mã QR của tủ {entity.Locker.Code}.");
+        }
         if (entity.Cancellation is not null || entity.Status != ReturnRequestStatus.Created) throw new ConflictException(ReturnErrorCodes.InvalidState, "Return request cannot be allocated in its current state.");
 
         DateTimeOffset now = timeProvider.GetUtcNow();
@@ -103,7 +188,8 @@ public sealed class ReturnRequestService(
             null,
             entity.Id,
             expiresAt,
-            cancellationToken);
+            cancellationToken,
+            entity.ResidentProfileId);
         if (reservation is null) throw new ConflictException(LockerErrorCodes.NoAvailableCompartment, "No compartment is available in this locker.");
         LockerCompartment compartment = reservation.LockerCompartment;
         entity.AllocatedCompartmentId = compartment.Id;
@@ -134,6 +220,30 @@ public sealed class ReturnRequestService(
         return new ReturnUnlockResponse(entity.Id, compartment.Code, opened.AccessEventId, expiresAt);
     }
 
+    public async Task<ReturnUnlockResponse> RecipientOpenCompartmentAsync(Guid recipientUserId, Guid id, string scannedLockerCode, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(scannedLockerCode))
+            throw BadRequestException.For("scannedLockerCode", "Vui lòng quét mã QR trên tủ để mở ngăn.");
+        await using var transition = await ReturnTransitionLock.AcquireAsync(dbContext, id, cancellationToken);
+        ReturnRequest entity = await FullQuery().SingleOrDefaultAsync(item => item.Id == id && item.RecipientUserId == recipientUserId, cancellationToken)
+            ?? throw new NotFoundException(ReturnErrorCodes.NotFound, "Không tìm thấy đơn gửi đồ.");
+        if (!string.Equals(scannedLockerCode.Trim(), entity.Locker.Code, StringComparison.OrdinalIgnoreCase))
+            throw new ConflictException("locker/qr_mismatch", $"Đơn này nằm ở tủ {entity.Locker.Code}, bạn đang quét sai tủ.");
+        if (entity.Cancellation is not null || entity.Status != ReturnRequestStatus.Deposited || entity.AllocatedCompartmentId is null || entity.AllocatedCompartment is null)
+            throw new ConflictException(ReturnErrorCodes.InvalidState, "Đơn hàng hiện không ở trạng thái chờ lấy.");
+
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        OpenLockerResponse opened = await lockerAccessService.OpenAsync(new OpenLockerRequest(
+            entity.LockerId, entity.AllocatedCompartmentId.Value, recipientUserId, null, null, entity.Id,
+            LockerAccessType.ShipperReturnPickup, LockerAccessMethod.RemoteApp, null, "Recipient Account"), cancellationToken);
+        if (opened.Result != LockerAccessResult.Succeeded)
+            throw new ServiceUnavailableException(LockerErrorCodes.OpenFailed, "Không thể mở ngăn tủ.");
+        AddAudit(recipientUserId, "ReturnRequest.RecipientOpened", nameof(ReturnRequest), entity.Id, entity.AllocatedCompartment.Code, now);
+        await dbContext.SaveChangesAsync(cancellationToken);
+        if (transition is not null) await transition.CommitAsync(cancellationToken);
+        return new ReturnUnlockResponse(entity.Id, entity.AllocatedCompartment.Code, opened.AccessEventId, now.AddMinutes(5));
+    }
+
     public async Task FinalizeDepositAsync(
         Guid id,
         DateTimeOffset completedAt,
@@ -157,6 +267,13 @@ public sealed class ReturnRequestService(
             entity.Cancellation is null
                 ? $"Return parcel is stored in compartment {entity.AllocatedCompartment.Code}. Shipper pickup code: {entity.ReturnCode}."
                 : "Cancellation is pending verification. Do not share the previous pickup code or try to retrieve the parcel yet.");
+        Guid? recipientPushId = null;
+        if (entity.RecipientUserId.HasValue && entity.Cancellation is null)
+        {
+            recipientPushId = pushNotificationService.EnqueueReturnNotification(
+                entity.RecipientUserId.Value, entity.Id, "ReturnIncoming", "Bạn có đồ cần nhận",
+                $"{entity.ResidentProfile.FullName} đã gửi đồ cho bạn tại tủ {entity.Locker.Code} ({entity.Locker.Address}) - ngăn {entity.AllocatedCompartment.Code}.");
+        }
         AddAudit(entity.ResidentProfile.UserId, "ReturnRequest.Deposited", nameof(ReturnRequest), entity.Id, entity.AllocatedCompartment.Code, now);
         await dbContext.SaveChangesAsync(cancellationToken);
         if (transition is not null) await transition.CommitAsync(cancellationToken);
@@ -165,12 +282,14 @@ public sealed class ReturnRequestService(
             postCommitActions.Add(async ct =>
             {
                 await pushNotificationService.TrySendAsync(pushId, ct);
+                if (recipientPushId.HasValue) await pushNotificationService.TrySendAsync(recipientPushId.Value, ct);
                 await PublishAsync(entity, ct);
             });
         }
         else
         {
             await pushNotificationService.TrySendAsync(pushId, cancellationToken);
+            if (recipientPushId.HasValue) await pushNotificationService.TrySendAsync(recipientPushId.Value, cancellationToken);
             await PublishAsync(entity, cancellationToken);
         }
     }
@@ -436,5 +555,7 @@ public sealed class ReturnRequestService(
                 "Cancelled" => "Return cancelled before a compartment was allocated.",
                 "AlreadyCollected" => "The shipper has already collected this return. Cancellation did not complete.",
                 _ => "Cancellation requested. Web pickup is revoked, but offline code revocation and physical custody are not verified. Do not share the old code or retrieve the parcel. Contact the locker operator."
-            }));
+            }),
+        item.RecipientPhone,
+        item.RecipientNameSnapshot);
 }
