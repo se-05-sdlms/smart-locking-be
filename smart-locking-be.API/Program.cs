@@ -27,11 +27,6 @@ try
     // 2. Gom cấu hình HTTP Request Pipeline trong DependencyInjection.cs của tầng API
     app.UseApiPipeline();
 
-    if (app.Environment.IsDevelopment())
-    {
-        await smart_locking_be.API.LocalDevSeeder.SeedIfEmptyAsync(app.Services);
-    }
-
     app.Run();
 }
 catch (Exception exception)
