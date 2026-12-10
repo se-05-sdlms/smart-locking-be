@@ -68,34 +68,51 @@ Cập nhật tối thiểu `ConnectionStrings` và `Jwt` trong `smart-locking-be
 
 ## 2. Chạy Migration để tạo Schema & Seed Data
 
-### 2.1. Restore & Apply toàn bộ Migration (bao gồm dữ liệu demo)
+> **Quan trọng với DB trắng hoàn toàn:** `LocalDevSeeder` chỉ tự tạo `SystemPolicy` khi bảng `"User"` đang rỗng. Nếu chạy thẳng `dotnet ef database update` lên bản mới nhất ngay từ đầu, migration demo sẽ chèn 2 user mẫu vào `"User"` trước khiến `LocalDevSeeder` bỏ qua tạo `SystemPolicy` (lúc đó `BOX-DEMO-0842`, `BOX-DEMO-0851` và kịch bản gửi hàng mới sẽ thiếu `SystemPolicy`). Hãy chạy đúng 3 bước dưới đây nếu cài DB mới từ đầu.
 
-```bash
-dotnet restore smart-locking-be.sln
+### 2.1. Trường hợp DB mới tạo (trống hoàn toàn)
 
-dotnet ef database update \
-  --project smart-locking-be.Infrastructure \
-  --startup-project smart-locking-be.API
-```
+1. **Restore & tạo schema (trước migration demo):**
+   ```bash
+   dotnet restore smart-locking-be.sln
 
-Lệnh trên sẽ tạo toàn bộ các bảng của hệ thống và tự động chạy migration **`20261209151547_SeedDemoLockerSimulatorData`** để seed dữ liệu tủ demo vào PostgreSQL.
+   dotnet ef database update 20261206041137_AddFixedCompartmentsAndReturnRecipient \
+     --project smart-locking-be.Infrastructure \
+     --startup-project smart-locking-be.API
+   ```
+2. **Khởi động API 1 lần để `LocalDevSeeder` tạo `SystemPolicy` & tài khoản dev, rồi nhấn `Ctrl+C` để dừng:**
+   ```bash
+   dotnet run --project smart-locking-be.API --launch-profile http
+   ```
+   *(Hoặc dùng tool `dotnet run --project tools/SmartLocking.DemoSeeder -- --apply` nếu muốn seed bộ dữ liệu đầy đủ 41 bảng.)*
+3. **Apply migration dữ liệu demo (`20261209151547_SeedDemoLockerSimulatorData`):**
+   ```bash
+   dotnet ef database update \
+     --project smart-locking-be.Infrastructure \
+     --startup-project smart-locking-be.API
+   ```
+   Lúc này bảng `"SystemPolicy"` đã có dữ liệu nên migration sẽ seed đủ: `DEMO-A`, `DEMO-B`, 5 ngăn tủ, 2 cư dân mẫu, **2 kiện hàng mẫu (`BOX-DEMO-0842`, `BOX-DEMO-0851`)** và 3 `LockerEvent`.
 
-### 2.2. Lưu ý thứ tự seed `SystemPolicy` (nếu DB hoàn toàn trống)
-Migration `20261209151547_SeedDemoLockerSimulatorData` kiểm tra `SELECT "Id" FROM "SystemPolicy" ... LIMIT 1` trước khi tạo 2 kiện hàng mẫu (`BOX-DEMO-0842`, `BOX-DEMO-0851`):
-- Nếu DB **chưa có** `SystemPolicy` tại thời điểm chạy `dotnet ef database update`, các tủ/ngăn/user/event demo vẫn được tạo, còn 2 kiện hàng mẫu sẽ được bỏ qua.
-- Cách xử lý khi tạo DB trắng từ đầu:
-  1. Chạy `dotnet ef database update ...` để tạo schema.
-  2. Khởi động API 1 lần ở môi trường `Development` (`dotnet run --project smart-locking-be.API --launch-profile http`) để `LocalDevSeeder.SeedIfEmptyAsync` tạo `SystemPolicy` (hoặc chạy `dotnet run --project tools/SmartLocking.DemoSeeder -- --apply`).
-  3. Rollback 1 bước rồi apply lại migration demo để sinh đủ 2 kiện hàng mẫu:
-     ```bash
-     dotnet ef database update 20261206041137_AddFixedCompartmentsAndReturnRecipient \
-       --project smart-locking-be.Infrastructure \
-       --startup-project smart-locking-be.API
+### 2.2. Trường hợp DB đã có sẵn `SystemPolicy` (hoặc cần sửa nếu lỡ chạy thẳng `database update` trên DB trắng)
 
-     dotnet ef database update \
-       --project smart-locking-be.Infrastructure \
-       --startup-project smart-locking-be.API
-     ```
+- Nếu DB **đã có** `SystemPolicy`, chỉ cần chạy:
+  ```bash
+  dotnet ef database update \
+    --project smart-locking-be.Infrastructure \
+    --startup-project smart-locking-be.API
+  ```
+- Nếu lỡ chạy thẳng `dotnet ef database update` trên DB trắng khiến chưa có `SystemPolicy`, rollback 1 bước về `20261206041137_AddFixedCompartmentsAndReturnRecipient`, chạy API 1 lần cho `LocalDevSeeder` tạo `SystemPolicy`, dừng API rồi `dotnet ef database update` lại:
+  ```bash
+  dotnet ef database update 20261206041137_AddFixedCompartmentsAndReturnRecipient \
+    --project smart-locking-be.Infrastructure \
+    --startup-project smart-locking-be.API
+
+  # Chạy API 1 lần (dotnet run --project smart-locking-be.API --launch-profile http) rồi Ctrl+C
+
+  dotnet ef database update \
+    --project smart-locking-be.Infrastructure \
+    --startup-project smart-locking-be.API
+  ```
 
 ### 2.3. Rollback Migration Demo
 
@@ -168,3 +185,13 @@ dotnet run --project smart-locking-be.API --launch-profile http
 - Controller simulator: `smart-locking-be.API/Controllers/DemoLockerSimulatorController.cs`
 - Base route: `/api/demo/locker-simulator` (trả về HTTP `404` ngoài môi trường `Development`)
 - Reset dữ liệu demo: `POST /api/demo/locker-simulator/lockers/{lockerId}/reset` đưa tủ về `Online`, đóng tất cả cửa về `Closed`, khôi phục `BOX-DEMO-0842` và `BOX-DEMO-0851` về `Stored`, và đánh dấu `Removed` các kiện `BOX-DEMO-*` phát sinh thêm trong lúc demo.
+
+### Chạy Frontend Simulator khớp với nhánh này
+- Repo FE: `https://github.com/vohai04/smart-locker` (nhánh `main`)
+- Cài & chạy local:
+  ```bash
+  npm install
+  npm run dev
+  ```
+- Mặc định FE gọi về `http://localhost:5005` (hoặc cấu hình `VITE_API_BASE_URL` trong `.env` theo `.env.example`).
+- Mở trang mô phỏng tại: `http://localhost:5173/demo/locker-test`
