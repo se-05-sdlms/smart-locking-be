@@ -1,24 +1,127 @@
-# Demo Locker Door Simulator — Migration & Seed Data
+# Demo Locker Door Simulator — Cài Database, Migration & Seed Data
 
-Tài liệu này mô tả migration seed dữ liệu và API mô phỏng phục vụ thuyết trình cho nhánh `demo/locker-door-simulator`.
+Tài liệu này hướng dẫn cài đặt database PostgreSQL, chạy migration và seed dữ liệu mô phỏng phục vụ thuyết trình cho nhánh `demo/locker-door-simulator`.
 
-## 1. Migration liên quan
+---
+
+## 1. Cài đặt môi trường & Database PostgreSQL
+
+### 1.1. Yêu cầu công cụ
+- **.NET SDK 8.x** (`dotnet --version`)
+- **PostgreSQL 15+** (local hoặc Supabase PostgreSQL)
+- **EF Core CLI 8.0.11** (giữ đúng bản 8.x, không nâng lên 9.x):
+  ```bash
+  dotnet tool update --global dotnet-ef --version 8.0.11
+  dotnet ef --version
+  ```
+
+### 1.2. Tạo Database trên PostgreSQL local
+Đăng nhập PostgreSQL (hoặc pgAdmin / `psql`) và tạo database `smart_locking_dev`:
+
+```sql
+CREATE DATABASE smart_locking_dev;
+```
+
+*(Hoặc chạy nhanh qua Docker nếu chưa cài PostgreSQL trực tiếp trên máy:)*
+
+```bash
+docker run -d \
+  --name smart-locking-postgres \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=smart_locking_dev \
+  -p 5432:5432 \
+  postgres:16
+```
+
+### 1.3. Cấu hình `appsettings.Development.json`
+File `smart-locking-be.API/appsettings.Development.json` được `.gitignore`, cần tự tạo ở máy local:
+
+```powershell
+# Windows PowerShell
+Copy-Item smart-locking-be.API/appsettings.json smart-locking-be.API/appsettings.Development.json
+```
+
+```bash
+# macOS / Linux / Git Bash
+cp smart-locking-be.API/appsettings.json smart-locking-be.API/appsettings.Development.json
+```
+
+Cập nhật tối thiểu `ConnectionStrings` và `Jwt` trong `smart-locking-be.API/appsettings.Development.json`:
+
+```json
+{
+  "ConnectionStrings": {
+    "DefaultConnection": "Host=localhost;Port=5432;Database=smart_locking_dev;Username=postgres;Password=postgres"
+  },
+  "Jwt": {
+    "Key": "development-only-secret-key-please-change-32-bytes",
+    "Issuer": "smart-locking-be",
+    "Audience": "smart-locking-clients"
+  }
+}
+```
+
+*(Thay `Username`, `Password`, `Database` đúng theo thông số PostgreSQL trên máy bạn. Cũng có thể truyền qua biến môi trường `ConnectionStrings__DefaultConnection`.)*
+
+---
+
+## 2. Chạy Migration để tạo Schema & Seed Data
+
+### 2.1. Restore & Apply toàn bộ Migration (bao gồm dữ liệu demo)
+
+```bash
+dotnet restore smart-locking-be.sln
+
+dotnet ef database update \
+  --project smart-locking-be.Infrastructure \
+  --startup-project smart-locking-be.API
+```
+
+Lệnh trên sẽ tạo toàn bộ các bảng của hệ thống và tự động chạy migration **`20261209151547_SeedDemoLockerSimulatorData`** để seed dữ liệu tủ demo vào PostgreSQL.
+
+### 2.2. Lưu ý thứ tự seed `SystemPolicy` (nếu DB hoàn toàn trống)
+Migration `20261209151547_SeedDemoLockerSimulatorData` kiểm tra `SELECT "Id" FROM "SystemPolicy" ... LIMIT 1` trước khi tạo 2 kiện hàng mẫu (`BOX-DEMO-0842`, `BOX-DEMO-0851`):
+- Nếu DB **chưa có** `SystemPolicy` tại thời điểm chạy `dotnet ef database update`, các tủ/ngăn/user/event demo vẫn được tạo, còn 2 kiện hàng mẫu sẽ được bỏ qua.
+- Cách xử lý khi tạo DB trắng từ đầu:
+  1. Chạy `dotnet ef database update ...` để tạo schema.
+  2. Khởi động API 1 lần ở môi trường `Development` (`dotnet run --project smart-locking-be.API --launch-profile http`) để `LocalDevSeeder.SeedIfEmptyAsync` tạo `SystemPolicy` (hoặc chạy `dotnet run --project tools/SmartLocking.DemoSeeder -- --apply`).
+  3. Rollback 1 bước rồi apply lại migration demo để sinh đủ 2 kiện hàng mẫu:
+     ```bash
+     dotnet ef database update 20261206041137_AddFixedCompartmentsAndReturnRecipient \
+       --project smart-locking-be.Infrastructure \
+       --startup-project smart-locking-be.API
+
+     dotnet ef database update \
+       --project smart-locking-be.Infrastructure \
+       --startup-project smart-locking-be.API
+     ```
+
+### 2.3. Rollback Migration Demo
+
+```bash
+dotnet ef database update 20261206041137_AddFixedCompartmentsAndReturnRecipient \
+  --project smart-locking-be.Infrastructure \
+  --startup-project smart-locking-be.API
+```
+
+---
+
+## 3. Chi tiết Migration & Dữ liệu được Seed
 
 - **Migration ID:** `20261209151547_SeedDemoLockerSimulatorData`
 - **File:** `smart-locking-be.Infrastructure/Persistence/Migrations/20261209151547_SeedDemoLockerSimulatorData.cs`
-- **Tính chất:** Pure SQL data migration (chỉ `INSERT ... ON CONFLICT` trong `Up` và `DELETE` đúng các ID seed trong `Down`), không thay đổi schema database.
-- **Idempotency:** An toàn khi chạy trên database đã có dữ liệu; các bản ghi `Locker` và `LockerCompartment` demo sẽ được cập nhật về `ConnectionStatus = 'Online'` và `DoorStatus = 'Closed'`.
+- **Tính chất:** Pure SQL data migration (`INSERT ... ON CONFLICT` trong `Up`, `DELETE` đúng các ID seed trong `Down`), không làm thay đổi schema bảng.
+- **Idempotency:** An toàn khi chạy trên DB đã có dữ liệu; các bản ghi `Locker` và `LockerCompartment` demo sẽ được cập nhật về `ConnectionStatus = 'Online'` và `DoorStatus = 'Closed'`.
 
-## 2. Dữ liệu được seed trong PostgreSQL
-
-### 2.1. Tủ Locker (`"Locker"`)
+### 3.1. Tủ Locker (`"Locker"`)
 
 | Id | Code | DeviceIdentifier | Số ngăn | OperationalStatus | ConnectionStatus | Địa chỉ |
 | :--- | :--- | :--- | :---: | :--- | :--- | :--- |
 | `d0000000-0000-0000-0000-000000000001` | `DEMO-A` | `DEMO-309228` | 4 | `Operational` | `Online` | Sảnh chính Tòa FPT Plaza 1 · Khu đô thị FPT City (Demo 4 ngăn) |
 | `d0000000-0000-0000-0000-000000000002` | `DEMO-B` | `DEMO-1A0844` | 1 | `Operational` | `Online` | Sảnh phụ Tòa FPT Plaza 2 · Khu đô thị FPT City (Demo 1 ngăn) |
 
-### 2.2. Ngăn tủ (`"LockerCompartment"`)
+### 3.2. Ngăn tủ (`"LockerCompartment"`)
 
 | Id | Locker (`Code`) | Code | HardwareCode | HardwareChannel | OperationalStatus | DoorStatus |
 | :--- | :--- | :--- | :--- | :---: | :--- | :--- |
@@ -28,7 +131,7 @@ Tài liệu này mô tả migration seed dữ liệu và API mô phỏng phục 
 | `d1000000-0000-0000-0000-000000000004` | `DEMO-A` | `A04` | `DEMO-CH-04` | 4 | `Operational` | `Closed` |
 | `d1000000-0000-0000-0000-000000000005` | `DEMO-B` | `B01` | `DEMO-CH-01` | 1 | `Operational` | `Closed` |
 
-### 2.3. Cư dân mẫu (`"User"` & `"ResidentProfile"`)
+### 3.3. Cư dân mẫu (`"User"` & `"ResidentProfile"`)
 
 | User Id | ResidentProfile Id | Họ tên | Email | SĐT | Tủ đăng ký | ApprovalMode |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -37,45 +140,31 @@ Tài liệu này mô tả migration seed dữ liệu và API mô phỏng phục 
 
 > Lưu ý: `PasswordHash` của 2 user mẫu là `'DEMO_SEED_HASH'` (chỉ dùng để hiển thị thông tin người nhận kiện hàng trên simulator, không dùng để đăng nhập).
 
-### 2.4. Yêu cầu giao hàng & Kiện hàng mẫu (`"DeliveryRequest"` & `"Parcel"`)
+### 3.4. Yêu cầu giao hàng & Kiện hàng mẫu (`"DeliveryRequest"` & `"Parcel"`)
 
-Phần này chỉ được insert nếu bảng `"SystemPolicy"` đã có ít nhất 1 bản ghi (ưu tiên bản ghi `IsActive = true`, mới nhất):
+*(Chỉ tạo khi bảng `"SystemPolicy"` đã có ít nhất 1 bản ghi)*
 
 | DeliveryRequest Id | Parcel Id | ParcelCode | Ngăn tủ | Người nhận | Status (`Parcel`) |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | `d4000000-0000-0000-0000-000000000001` | `d5000000-0000-0000-0000-000000000001` | `BOX-DEMO-0842` | `A02` | Nguyễn Minh Khôi (`0909888001`) | `Stored` |
 | `d4000000-0000-0000-0000-000000000002` | `d5000000-0000-0000-0000-000000000002` | `BOX-DEMO-0851` | `A03` | Trần Thảo Vy (`0909888002`) | `Stored` |
 
-### 2.5. Nhật ký sự kiện khởi tạo (`"LockerEvent"`)
+### 3.5. Nhật ký sự kiện khởi tạo (`"LockerEvent"`)
 
 - `d6000000-0000-0000-0000-000000000001`: `ConnectionChanged` (`Offline` → `Online`) cho tủ `DEMO-A`.
 - `d6000000-0000-0000-0000-000000000002`: `DoorChanged` (`Unknown` → `Closed`) cho ngăn `A01`.
 - `d6000000-0000-0000-0000-000000000003`: `ConnectionChanged` (`Offline` → `Online`) cho tủ `DEMO-B`.
 
-## 3. Cách áp dụng & Rollback Migration
+---
 
-### Áp dụng migration lên PostgreSQL local
-
-```bash
-dotnet ef database update \
-  --project smart-locking-be.Infrastructure \
-  --startup-project smart-locking-be.API
-```
-
-> **Lưu ý nếu DB hoàn toàn trống:** Migration này kiểm tra `SELECT "Id" FROM "SystemPolicy" ... LIMIT 1`. Nếu DB chưa có `SystemPolicy` tại thời điểm chạy migration, 2 kiện hàng mẫu `BOX-DEMO-0842` và `BOX-DEMO-0851` sẽ không được tạo (các tủ, ngăn tủ, user và event vẫn được tạo bình thường). Có thể seed `SystemPolicy` trước (bằng `LocalDevSeeder` khi chạy API ở môi trường `Development`, hoặc tool `SmartLocking.DemoSeeder`), rồi chạy lại migration hoặc rollback/re-apply.
-
-### Rollback migration
-
-Quay về migration ngay trước đó (`20261206041137_AddFixedCompartmentsAndReturnRecipient`):
+## 4. Chạy Backend & API Simulator (môi trường Development)
 
 ```bash
-dotnet ef database update 20261206041137_AddFixedCompartmentsAndReturnRecipient \
-  --project smart-locking-be.Infrastructure \
-  --startup-project smart-locking-be.API
+dotnet run --project smart-locking-be.API --launch-profile http
 ```
 
-## 4. API Simulator đi kèm (chỉ môi trường Development)
-
-- **Controller:** `smart-locking-be.API/Controllers/DemoLockerSimulatorController.cs`
-- **Base route:** `/api/demo/locker-simulator` (trả về HTTP `404` ngoài môi trường `Development`)
-- **Reset dữ liệu demo:** `POST /api/demo/locker-simulator/lockers/{lockerId}/reset` đưa tủ về `Online`, đóng tất cả cửa về `Closed`, khôi phục `BOX-DEMO-0842` và `BOX-DEMO-0851` về `Stored`, và đánh dấu `Removed` các kiện `BOX-DEMO-*` phát sinh thêm trong lúc demo.
+- Local API URL: `http://localhost:5005`
+- Swagger UI: `http://localhost:5005/swagger`
+- Controller simulator: `smart-locking-be.API/Controllers/DemoLockerSimulatorController.cs`
+- Base route: `/api/demo/locker-simulator` (trả về HTTP `404` ngoài môi trường `Development`)
+- Reset dữ liệu demo: `POST /api/demo/locker-simulator/lockers/{lockerId}/reset` đưa tủ về `Online`, đóng tất cả cửa về `Closed`, khôi phục `BOX-DEMO-0842` và `BOX-DEMO-0851` về `Stored`, và đánh dấu `Removed` các kiện `BOX-DEMO-*` phát sinh thêm trong lúc demo.
